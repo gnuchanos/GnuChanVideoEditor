@@ -1,0 +1,76 @@
+[2026-11-23 01:19:07] Project saved:  clips=15
+[2026-11-23 01:21:43] Project saved:  clips=18
+[2026-11-23 01:21:54] Project saved:  clips=18
+[2026-11-23 01:22:36] Project saved:  clips=22
+[2026-11-23 01:22:40] Project saved:  clips=22
+[2026-11-23 01:23:18] Project saved:  clips=22
+[2026-11-23 01:45:13] Project saved:  clips=22
+[2026-11-23 01:50:10] Project saved:  clips=22
+[2026-11-23 01:50:59] Project saved:  clips=22
+[2026-11-23 01:51:04] Project saved:  clips=22
+[2026-11-23 01:53:02] Project saved:  clips=22
+[2026-11-23 01:53:16] Project saved:  clips=22
+[2026-11-23 01:53:22] Project saved:  clips=22
+[2026-11-23 01:53:24] Project saved:  clips=22
+[2026-11-23 01:53:39] Project saved:  clips=22
+[2026-11-23 01:53:42] Project saved:  clips=22
+[2026-11-23 01:54:22] Project saved:  clips=22
+[2026-11-23 02:10:42] Project saved:  clips=22
+[2026-11-23 02:10:58] Project saved:  clips=22
+[2026-11-23 02:17:52] Project saved:  clips=22
+[2026-11-23 03:13:57] Project saved:  clips=2
+[2026-11-23 03:14:06] Project saved:  clips=4
+[2026-11-23 03:15:23] XError: BadFont (invalid Font parameter) req=46 minor=0 res=0x2200002 serial=470355
+[2026-11-23 03:21:02] Project saved:  clips=4
+[2026-11-23 03:21:18] Project saved:  clips=6
+[2026-11-23 03:21:27] Project saved:  clips=6
+[2026-11-23 03:22:07] Project saved:  clips=8
+[2026-11-23 03:22:14] Project saved:  clips=10
+[2026-11-23 03:22:21] Project saved:  clips=10
+[2026-11-23 03:23:00] Project saved:  clips=10
+[2026-11-23 03:23:17] Project saved:  clips=14
+[2026-11-23 03:23:20] SPEED clip=27 asset=5 1.00x->1.25x src_dur=16713 new_dur=13370 src_in=0
+[2026-11-23 03:23:20] SPEED clip=28 asset=5 1.00x->1.25x src_dur=16713 new_dur=13370 src_in=0
+[2026-11-23 03:23:20] SPEED clip=27 asset=5 1.25x->1.50x src_dur=16712 new_dur=11141 src_in=0
+[2026-11-23 03:23:20] SPEED clip=28 asset=5 1.25x->1.50x src_dur=16712 new_dur=11141 src_in=0
+[2026-11-23 03:23:20] SPEED clip=27 asset=5 1.50x->1.75x src_dur=16711 new_dur=9549 src_in=0
+[2026-11-23 03:23:20] SPEED clip=28 asset=5 1.50x->1.75x src_dur=16711 new_dur=9549 src_in=0
+[2026-11-23 03:23:21] SPEED clip=27 asset=5 1.75x->2.00x src_dur=16710 new_dur=8355 src_in=0
+[2026-11-23 03:23:21] SPEED clip=28 asset=5 1.75x->2.00x src_dur=16710 new_dur=8355 src_in=0
+[2026-11-23 03:23:21] SPEED clip=27 asset=5 2.00x->2.25x src_dur=16710 new_dur=7426 src_in=0
+[2026-11-23 03:23:21] SPEED clip=28 asset=5 2.00x->2.25x src_dur=16710 new_dur=7426 src_in=0
+[2026-11-23 03:23:21] SPEED clip=27 asset=5 2.25x->2.50x src_dur=16708 new_dur=6683 src_in=0
+[2026-11-23 03:23:21] SPEED clip=28 asset=5 2.25x->2.50x src_dur=16708 new_dur=6683 src_in=0
+[2026-11-23 03:23:22] SPEED clip=27 asset=5 2.50x->2.75x src_dur=16707 new_dur=6075 src_in=0
+[2026-11-23 03:23:22] SPEED clip=28 asset=5 2.50x->2.75x src_dur=16707 new_dur=6075 src_in=0
+[2026-11-23 03:23:22] SPEED clip=27 asset=5 2.75x->3.00x src_dur=16706 new_dur=5568 src_in=0
+[2026-11-23 03:23:22] SPEED clip=28 asset=5 2.75x->3.00x src_dur=16706 new_dur=5568 src_in=0
+[2026-11-23 03:23:23] Project saved:  clips=14
+[2026-11-23 03:24:08] Project saved:  clips=14
+[2026-11-23 03:24:14] Project saved:  clips=14
+[2026-11-23 03:24:28] Project saved:  clips=14
+[2026-11-23 03:24:54] Project saved:  clips=16
+[2026-11-23 03:25:46] Project saved:  clips=18
+[2026-11-23 03:25:51] Project saved:  clips=18
+[2026-11-23 03:26:27] Project saved:  clips=18
+[2026-11-23 03:27:00] Project saved:  clips=18
+[2026-11-23 03:27:25] Project saved:  clips=19
+[2026-11-23 03:28:19] Project saved:  clips=19
+[2026-11-23 03:28:22] Project saved:  clips=19
+[2026-11-23 03:29:09] Project saved:  clips=19
+
+[CRASH] signal=6 (heap corruption or fatal signal). Backtrace:
+./build/GnuChanVideoEditor(+0x28f58) [0x557edfe1ff58]
+/lib/x86_64-linux-gnu/libc.so.6(+0x3fd70) [0x7fe0b2c4bd70]
+/lib/x86_64-linux-gnu/libc.so.6(+0x9469c) [0x7fe0b2ca069c]
+/lib/x86_64-linux-gnu/libc.so.6(gsignal+0x12) [0x7fe0b2c4bc42]
+/lib/x86_64-linux-gnu/libc.so.6(abort+0x22) [0x7fe0b2c344ac]
+/lib/x86_64-linux-gnu/libc.so.6(+0x29291) [0x7fe0b2c35291]
+/lib/x86_64-linux-gnu/libc.so.6(+0x9e1a5) [0x7fe0b2caa1a5]
+/lib/x86_64-linux-gnu/libc.so.6(+0xa1c78) [0x7fe0b2cadc78]
+/lib/x86_64-linux-gnu/libc.so.6(malloc+0xfe) [0x7fe0b2cae9ce]
+./build/GnuChanVideoEditor(gce_export_mp4+0x1246) [0x557edfe2f7f3]
+./build/GnuChanVideoEditor(+0x18d27) [0x557edfe0fd27]
+/lib/x86_64-linux-gnu/libc.so.6(+0x928bb) [0x7fe0b2c9e8bb]
+/lib/x86_64-linux-gnu/libc.so.6(+0x110538) [0x7fe0b2d1c538]
+

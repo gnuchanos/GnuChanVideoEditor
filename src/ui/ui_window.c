@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ui/ui_window.h"
+#include "gnuchan_lang.h"
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
@@ -26,6 +27,21 @@
 #include "ui/ui_layout.h"
 #include "ui/ui_theme.h"
 #include "ui/ui_timeline.h"
+#include "ui/ui_project.h"
+
+static int gce_x_error_handler(Display *dpy, XErrorEvent *ev) {
+    char msg[256];
+    char req[64] = "?", minor[64] = "?";
+    XGetErrorText(dpy, ev->error_code, msg, sizeof(msg));
+    snprintf(req, sizeof(req), "%d", ev->request_code);
+    snprintf(minor, sizeof(minor), "%d", ev->minor_code);
+    fprintf(stderr, "[XError] %s (req=%s minor=%s resource=0x%lx serial=%lu)\n",
+            msg, req, minor, (unsigned long)ev->resourceid, (unsigned long)ev->serial);
+    gce_project_debug_log(NULL, "XError: %s req=%d minor=%d res=0x%lx serial=%lu",
+                          msg, ev->request_code, ev->minor_code,
+                          (unsigned long)ev->resourceid, (unsigned long)ev->serial);
+    return 0;
+}
 
 typedef enum { ROW_NONE, ROW_BIN, ROW_ASSET } row_kind_t;
 
@@ -61,6 +77,33 @@ static unsigned long color_pixel(Display *dpy, const char *name, unsigned long f
 static void draw_text(Display *dpy, Drawable d, GC gc, int x, int y, const char *text) {
     if (!text) return;
     XDrawString(dpy, d, gc, x, y, text, (int)strlen(text));
+}
+
+static XFontStruct *g_ui_font = NULL;
+
+static void ui_font_init(Display *dpy, GC gc) {
+    if (g_ui_font || !dpy || !gc) return;
+    g_ui_font = XQueryFont(dpy, XGContextFromGC(gc));
+}
+
+static void ui_font_shutdown(Display *dpy) {
+    if (g_ui_font && dpy) { XFreeFont(dpy, g_ui_font); g_ui_font = NULL; }
+}
+
+static void ui_text_extents(Display *dpy, GC gc, const char *text, int *w, int *h) {
+    if (w) *w = 0;
+    if (h) *h = 0;
+    if (!text) return;
+    if (!g_ui_font) ui_font_init(dpy, gc);
+    if (!g_ui_font) {
+        if (w) *w = (int)strlen(text) * 8;
+        if (h) *h = 12;
+        return;
+    }
+    int dir, asc, desc; XCharStruct overall;
+    XTextExtents(g_ui_font, text, (int)strlen(text), &dir, &asc, &desc, &overall);
+    if (w) *w = overall.width;
+    if (h) *h = asc + desc;
 }
 
 static void fill_rect(Display *dpy, Drawable d, GC gc, const gce_rect_t *r, const char *color, unsigned long fallback) {
@@ -102,7 +145,7 @@ static void draw_header(Display *dpy, Drawable d, GC gc, const gce_ui_layout_t *
     snprintf(title, sizeof(title), "%.120s%s", app->project.name[0] ? app->project.name : "Untitled Project", app->project.dirty ? " *" : "");
     draw_text(dpy, d, gc, l->header.x + 10, l->header.y + 21, title);
 
-    draw_button(dpy, d, gc, &l->settings_btn, "Settings", theme, app->settings_open);
+    draw_button(dpy, d, gc, &l->settings_btn, gnuchan_lang_t("ve_settings"), theme, app->settings_open);
 }
 
 static void draw_bin_rows(Display *dpy, Drawable d, GC gc, const gce_rect_t *content, const gce_project_t *proj, const gce_ui_app_t *app,
@@ -123,11 +166,11 @@ static void draw_project_panel(Display *dpy, Drawable d, GC gc, const gce_ui_lay
     const gce_rect_t *r = &l->project;
     draw_panel(dpy, d, gc, r, "Project", theme, fb);
 
-    draw_button(dpy, d, gc, &l->project_new_btn, "New", theme, false);
-    draw_button(dpy, d, gc, &l->project_open_btn, "Open", theme, false);
-    draw_button(dpy, d, gc, &l->project_import_btn, "Import", theme, false);
-    draw_button(dpy, d, gc, &l->project_save_btn, "Save", theme, false);
-    draw_button(dpy, d, gc, &l->project_export_btn, "Export", theme, false);
+    draw_button(dpy, d, gc, &l->project_new_btn, gnuchan_lang_t("ve_new"), theme, false);
+    draw_button(dpy, d, gc, &l->project_open_btn, gnuchan_lang_t("ve_open"), theme, false);
+    draw_button(dpy, d, gc, &l->project_import_btn, gnuchan_lang_t("ve_import"), theme, false);
+    draw_button(dpy, d, gc, &l->project_save_btn, gnuchan_lang_t("ve_save"), theme, false);
+    draw_button(dpy, d, gc, &l->project_export_btn, gnuchan_lang_t("ve_export"), theme, false);
 
     gce_rect_t content;
     project_content_rect(r, &content);
@@ -189,7 +232,8 @@ static void draw_bin_rows(Display *dpy, Drawable d, GC gc, const gce_rect_t *con
     int nb = collect_bins(proj, parent_bin_id, bins, GCE_MAX_BINS);
     for (int bi = 0; bi < nb; ++bi) {
         int i = bins[bi];
-        if (*row >= start_row && *row < start_row + max_rows) {
+        if (*row >= start_row + max_rows) return;
+        if (*row >= start_row) {
             int drawn = *row - start_row;
             int y = content->y + top_pad + drawn * line_h;
             bool selected = (app->selected_bin_id == proj->bins[i].id);
@@ -207,16 +251,18 @@ static void draw_bin_rows(Display *dpy, Drawable d, GC gc, const gce_rect_t *con
         (*row)++;
         if (proj->bins[i].expanded) {
             draw_bin_rows(dpy, d, gc, content, proj, app, theme, proj->bins[i].id, depth + 1, row, start_row, max_rows);
+            if (*row >= start_row + max_rows) return;
         }
     }
     int assets[GCE_MAX_ASSETS];
     int na = collect_assets(proj, parent_bin_id, assets, GCE_MAX_ASSETS);
     for (int ai = 0; ai < na; ++ai) {
         int i = assets[ai];
-        if (*row >= start_row && *row < start_row + max_rows) {
+        if (*row >= start_row + max_rows) return;
+        if (*row >= start_row) {
             int drawn = *row - start_row;
             int y = content->y + top_pad + drawn * line_h;
-            bool selected = (app->selected_asset_id == proj->assets[i].id);
+            bool selected = proj->assets[i].selected || (app->selected_asset_id == proj->assets[i].id);
             if (selected) {
                 gce_rect_t hl = {content->x, y - 12, content->w, 16};
                 fill_rect(dpy, d, gc, &hl, theme->accent_soft, fb);
@@ -268,34 +314,73 @@ static int project_count_rows(const gce_project_t *proj, int parent_bin_id) {
     return count;
 }
 
-static bool project_click(Display *dpy, Drawable d, GC gc, const gce_ui_layout_t *l, gce_ui_app_t *app, const gce_theme_t *theme, int mx, int my) {
+static void project_clear_asset_selection(gce_project_t *proj) {
+    if (!proj) return;
+    for (int i = 0; i < GCE_MAX_ASSETS; ++i) if (proj->assets[i].used) proj->assets[i].selected = false;
+}
+
+static int project_asset_row_index(gce_project_t *proj, int asset_id) {
+    /* linear scan by walking visible rows */
+    int total = project_count_rows(proj, -1);
+    for (int r = 0; r < total; ++r) {
+        int cur = 0; row_kind_t k = ROW_NONE; int id = -1;
+        project_hit_test_row(proj, -1, r, &cur, &k, &id);
+        if (k == ROW_ASSET && id == asset_id) return r;
+    }
+    return -1;
+}
+
+static bool project_click(Display *dpy, Drawable d, GC gc, const gce_ui_layout_t *l, gce_ui_app_t *app, const gce_theme_t *theme, int mx, int my, bool ctrl, bool shift) {
     (void)dpy; (void)d; (void)gc; (void)theme;
     gce_rect_t content;
     project_content_rect(&l->project, &content);
     if (!gce_rect_contains(&content, mx, my)) return false;
     int top_pad = 14;
     int line_h = 18;
-    int local_y = my - content.y - top_pad + 12; /* +12 to align with text baseline/highlight */
+    int local_y = my - content.y - top_pad + 12;
     if (local_y < 0) return false;
     int row_idx = local_y / line_h + app->project_scroll;
     if (row_idx < 0) return false;
     int cur = 0; row_kind_t kind = ROW_NONE; int id = -1;
     project_hit_test_row(&app->project, -1, row_idx, &cur, &kind, &id);
     if (kind == ROW_BIN) {
-        if (app->selected_bin_id == id) {
-            /* toggle expand */
+        if (!ctrl && !shift && app->selected_bin_id == id) {
             for (int i = 0; i < GCE_MAX_BINS; ++i) if (app->project.bins[i].used && app->project.bins[i].id == id) {
                 app->project.bins[i].expanded = !app->project.bins[i].expanded;
                 break;
             }
         }
+        if (!ctrl) project_clear_asset_selection(&app->project);
         app->selected_bin_id = id;
         app->selected_asset_id = -1;
         snprintf(app->status_msg, sizeof(app->status_msg), "Bin selected");
         return true;
     } else if (kind == ROW_ASSET) {
+        if (shift && app->selected_asset_id >= 0) {
+            int arow = project_asset_row_index(&app->project, app->selected_asset_id);
+            int brow = row_idx;
+            if (arow >= 0) {
+                int lo = arow < brow ? arow : brow;
+                int hi = arow > brow ? arow : brow;
+                if (!ctrl) project_clear_asset_selection(&app->project);
+                for (int r = lo; r <= hi; ++r) {
+                    int c2 = 0; row_kind_t k2 = ROW_NONE; int id2 = -1;
+                    project_hit_test_row(&app->project, -1, r, &c2, &k2, &id2);
+                    if (k2 == ROW_ASSET) {
+                        for (int i = 0; i < GCE_MAX_ASSETS; ++i)
+                            if (app->project.assets[i].used && app->project.assets[i].id == id2) { app->project.assets[i].selected = true; break; }
+                    }
+                }
+            }
+        } else if (ctrl) {
+            for (int i = 0; i < GCE_MAX_ASSETS; ++i)
+                if (app->project.assets[i].used && app->project.assets[i].id == id) { app->project.assets[i].selected = !app->project.assets[i].selected; break; }
+        } else {
+            project_clear_asset_selection(&app->project);
+            for (int i = 0; i < GCE_MAX_ASSETS; ++i)
+                if (app->project.assets[i].used && app->project.assets[i].id == id) { app->project.assets[i].selected = true; break; }
+        }
         app->selected_asset_id = id;
-        /* find its bin */
         for (int i = 0; i < GCE_MAX_ASSETS; ++i) if (app->project.assets[i].used && app->project.assets[i].id == id) {
             app->selected_bin_id = app->project.assets[i].bin_id;
             snprintf(app->status_msg, sizeof(app->status_msg), "Asset: %.180s", app->project.assets[i].path);
@@ -304,6 +389,26 @@ static bool project_click(Display *dpy, Drawable d, GC gc, const gce_ui_layout_t
         return true;
     }
     return false;
+}
+
+static void project_prune_missing_assets(gce_ui_app_t *app) {
+    if (!app) return;
+    int removed = 0;
+    for (int i = 0; i < GCE_MAX_ASSETS; ++i) {
+        gce_asset_t *a = &app->project.assets[i];
+        if (!a->used) continue;
+        if (a->path[0] == '\0') continue;
+        struct stat st;
+        if (stat(a->path, &st) == 0) continue;
+        int aid = a->id;
+        gce_ui_timeline_remove_asset_refs(&app->timeline, aid);
+        gce_project_remove_asset(&app->project, aid);
+        if (app->selected_asset_id == aid) app->selected_asset_id = -1;
+        removed++;
+    }
+    if (removed > 0) {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Removed %d missing project asset(s)", removed);
+    }
 }
 
 static void format_timecode(char *buf, size_t sz, int64_t ms) {
@@ -330,13 +435,8 @@ static const gce_canvas_opt_t *gce_canvas_options(void) {
     return opts;
 }
 
-static void settings_theme_item_rect(const gce_rect_t *p, int i, gce_rect_t *out) {
-    if (out) *out = (gce_rect_t){p->x + 8, p->y + 36 + i * 28, p->w - 16, 24};
-}
-
 static void settings_canvas_item_rect(const gce_rect_t *p, int i, gce_rect_t *out) {
-    int themes_bottom = p->y + 36 + GCE_THEME_COUNT * 28;
-    int y = themes_bottom + 26 + i * 24;
+    int y = p->y + 36 + 26 + i * 24;
     if (out) *out = (gce_rect_t){p->x + 8, y, p->w - 16, 22};
 }
 
@@ -389,8 +489,7 @@ static const gce_res_preset_t *canvas_resolution_presets(gce_canvas_ratio_t rati
 }
 
 static void settings_res_item_rect(const gce_rect_t *p, int i, gce_rect_t *out) {
-    int themes_bottom = p->y + 36 + GCE_THEME_COUNT * 28;
-    int canvas_bottom = themes_bottom + 26 + GCE_CANVAS_COUNT * 24;
+    int canvas_bottom = p->y + 36 + 26 + GCE_CANVAS_COUNT * 24;
     int y = canvas_bottom + 26 + i * 22;
     if (out) *out = (gce_rect_t){p->x + 8, y, p->w - 16, 20};
 }
@@ -443,7 +542,7 @@ static void draw_program_monitor(Display *dpy, Drawable d, GC gc, const gce_ui_l
     }
     if (!drew) {
         XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
-        draw_text(dpy, d, gc, canvas.x + 8, canvas.y + 24, pv ? "No frame" : "No preview");
+        draw_text(dpy, d, gc, canvas.x + 8, canvas.y + 24, pv ? gnuchan_lang_t("ve_no_frame") : gnuchan_lang_t("ve_no_preview"));
     }
     if (pv) {
         int rcount = 0;
@@ -467,8 +566,8 @@ static void draw_program_monitor(Display *dpy, Drawable d, GC gc, const gce_ui_l
         draw_text(dpy, d, gc, view.x + 8, view.y + 16, pinfo);
     }
 
-    draw_button(dpy, d, gc, &l->play_btn, app->playing ? "Pause" : "Play", theme, app->playing);
-    draw_button(dpy, d, gc, &l->stop_btn, "Stop", theme, false);
+    draw_button(dpy, d, gc, &l->play_btn, app->playing ? gnuchan_lang_t("ve_pause") : gnuchan_lang_t("ve_play"), theme, app->playing);
+    draw_button(dpy, d, gc, &l->stop_btn, gnuchan_lang_t("ve_stop"), theme, false);
 }
 
 typedef enum {
@@ -480,7 +579,31 @@ typedef enum {
     GCE_INS_ACT_POS_Y_DEC,
     GCE_INS_ACT_POS_Y_INC,
     GCE_INS_ACT_VOL_DEC,
-    GCE_INS_ACT_VOL_INC
+    GCE_INS_ACT_VOL_INC,
+    GCE_INS_ACT_FADE_IN_DEC,
+    GCE_INS_ACT_FADE_IN_INC,
+    GCE_INS_ACT_FADE_OUT_DEC,
+    GCE_INS_ACT_FADE_OUT_INC,
+    GCE_INS_ACT_OPACITY_DEC,
+    GCE_INS_ACT_OPACITY_INC,
+    GCE_INS_ACT_SPEED_DEC,
+    GCE_INS_ACT_SPEED_INC,
+    GCE_INS_ACT_ZOOM_DEC,
+    GCE_INS_ACT_ZOOM_INC,
+    GCE_INS_ACT_SCALE_X_DEC,
+    GCE_INS_ACT_SCALE_X_INC,
+    GCE_INS_ACT_SCALE_Y_DEC,
+    GCE_INS_ACT_SCALE_Y_INC,
+    GCE_INS_ACT_CROP_L_DEC,
+    GCE_INS_ACT_CROP_L_INC,
+    GCE_INS_ACT_CROP_R_DEC,
+    GCE_INS_ACT_CROP_R_INC,
+    GCE_INS_ACT_CROP_T_DEC,
+    GCE_INS_ACT_CROP_T_INC,
+    GCE_INS_ACT_CROP_B_DEC,
+    GCE_INS_ACT_CROP_B_INC,
+    GCE_INS_ACT_FADE_IN_COLOR,
+    GCE_INS_ACT_FADE_OUT_COLOR
 } gce_ins_action_t;
 
 static void inspector_get_targets(gce_ui_app_t *app, gce_tl_clip_t **out_video, gce_tl_clip_t **out_audio) {
@@ -520,6 +643,33 @@ static void inspector_get_targets_const(const gce_ui_app_t *app, const gce_tl_cl
     if (out_audio) *out_audio = a;
 }
 
+typedef struct { uint32_t color; const char *name; } gce_color_opt_t;
+static const gce_color_opt_t k_fade_colors[] = {
+    {0x000000u,"Black"},{0xFFFFFFu,"White"},{0xFF0000u,"Red"},{0x00FF00u,"Green"},
+    {0x0000FFu,"Blue"},{0xFFFF00u,"Yellow"},{0x00FFFFu,"Cyan"},{0xFF00FFu,"Magenta"},
+    {0xFFA500u,"Orange"},{0x808080u,"Gray"}
+};
+#define K_FADE_COLOR_N ((int)(sizeof(k_fade_colors)/sizeof(k_fade_colors[0])))
+
+static const char *fade_color_name(uint32_t c) {
+    for (int i = 0; i < K_FADE_COLOR_N; ++i) if (k_fade_colors[i].color == c) return k_fade_colors[i].name;
+    /* nearest named color for display */
+    int best = 0; long best_d = 1L<<30;
+    int cr=(c>>16)&0xFF, cg=(c>>8)&0xFF, cb=c&0xFF;
+    for (int i=0;i<K_FADE_COLOR_N;++i){ int r=(k_fade_colors[i].color>>16)&0xFF,g=(k_fade_colors[i].color>>8)&0xFF,b=k_fade_colors[i].color&0xFF; long d=(long)(r-cr)*(r-cr)+(long)(g-cg)*(g-cg)+(long)(b-cb)*(b-cb); if(d<best_d){best_d=d;best=i;} }
+    return k_fade_colors[best].name;
+}
+
+static gce_rect_t fade_color_popup_rect(const gce_rect_t *panel) {
+    /* anchor near inspector fade controls */
+    int w = 140, h = K_FADE_COLOR_N * 22 + 8;
+    int x = panel->x + 12;
+    int y = panel->y + 70 + 416;
+    if (y + h > panel->y + panel->h - 8) y = panel->y + panel->h - h - 8;
+    if (y < panel->y + 40) y = panel->y + 40;
+    return (gce_rect_t){x, y, w, h};
+}
+
 static void inspector_layout_row(const gce_rect_t *panel, int row_y, gce_rect_t *minus, gce_rect_t *plus) {
     int btn_w = 28, btn_h = 22;
     int right = panel->x + panel->w - 10;
@@ -527,8 +677,8 @@ static void inspector_layout_row(const gce_rect_t *panel, int row_y, gce_rect_t 
     if (minus) *minus = (gce_rect_t){right - btn_w * 2 - 6, row_y - 16, btn_w, btn_h};
 }
 
-static gce_ins_action_t inspector_action_at(const gce_rect_t *panel, bool has_video, bool has_audio, int mx, int my) {
-    int y = panel->y + 70;
+static gce_ins_action_t inspector_action_at(const gce_rect_t *panel, bool has_video, bool has_audio, int mx, int my, int scroll_y) {
+    int y = panel->y + 70 - scroll_y;
     y += 20; /* title */
     if (has_video) {
         y += 18; /* "Transform" label */
@@ -549,6 +699,51 @@ static gce_ins_action_t inspector_action_at(const gce_rect_t *panel, bool has_vi
         gce_rect_t mym, myp; inspector_layout_row(panel, y, &mym, &myp);
         if (gce_rect_contains(&mym, mx, my)) return GCE_INS_ACT_POS_Y_DEC;
         if (gce_rect_contains(&myp, mx, my)) return GCE_INS_ACT_POS_Y_INC;
+        y += 28;
+        /* Opacity */
+        gce_rect_t om, op; inspector_layout_row(panel, y, &om, &op);
+        if (gce_rect_contains(&om, mx, my)) return GCE_INS_ACT_OPACITY_DEC;
+        if (gce_rect_contains(&op, mx, my)) return GCE_INS_ACT_OPACITY_INC;
+        y += 28;
+        /* Speed */
+        gce_rect_t sm, sp; inspector_layout_row(panel, y, &sm, &sp);
+        if (gce_rect_contains(&sm, mx, my)) return GCE_INS_ACT_SPEED_DEC;
+        if (gce_rect_contains(&sp, mx, my)) return GCE_INS_ACT_SPEED_INC;
+        y += 28;
+        /* Zoom */
+        { gce_rect_t zm, zp; inspector_layout_row(panel, y, &zm, &zp);
+          if (gce_rect_contains(&zm, mx, my)) return GCE_INS_ACT_ZOOM_DEC;
+          if (gce_rect_contains(&zp, mx, my)) return GCE_INS_ACT_ZOOM_INC; }
+        y += 28;
+        /* Scale X */
+        { gce_rect_t sxm, sxp; inspector_layout_row(panel, y, &sxm, &sxp);
+          if (gce_rect_contains(&sxm, mx, my)) return GCE_INS_ACT_SCALE_X_DEC;
+          if (gce_rect_contains(&sxp, mx, my)) return GCE_INS_ACT_SCALE_X_INC; }
+        y += 28;
+        /* Scale Y */
+        { gce_rect_t sym, syp; inspector_layout_row(panel, y, &sym, &syp);
+          if (gce_rect_contains(&sym, mx, my)) return GCE_INS_ACT_SCALE_Y_DEC;
+          if (gce_rect_contains(&syp, mx, my)) return GCE_INS_ACT_SCALE_Y_INC; }
+        y += 28;
+        /* Crop L */
+        { gce_rect_t a,b; inspector_layout_row(panel, y, &a, &b);
+          if (gce_rect_contains(&a, mx, my)) return GCE_INS_ACT_CROP_L_DEC;
+          if (gce_rect_contains(&b, mx, my)) return GCE_INS_ACT_CROP_L_INC; }
+        y += 28;
+        /* Crop R */
+        { gce_rect_t a,b; inspector_layout_row(panel, y, &a, &b);
+          if (gce_rect_contains(&a, mx, my)) return GCE_INS_ACT_CROP_R_DEC;
+          if (gce_rect_contains(&b, mx, my)) return GCE_INS_ACT_CROP_R_INC; }
+        y += 28;
+        /* Crop T */
+        { gce_rect_t a,b; inspector_layout_row(panel, y, &a, &b);
+          if (gce_rect_contains(&a, mx, my)) return GCE_INS_ACT_CROP_T_DEC;
+          if (gce_rect_contains(&b, mx, my)) return GCE_INS_ACT_CROP_T_INC; }
+        y += 28;
+        /* Crop B */
+        { gce_rect_t a,b; inspector_layout_row(panel, y, &a, &b);
+          if (gce_rect_contains(&a, mx, my)) return GCE_INS_ACT_CROP_B_DEC;
+          if (gce_rect_contains(&b, mx, my)) return GCE_INS_ACT_CROP_B_INC; }
         y += 34;
     }
     if (has_audio) {
@@ -558,10 +753,54 @@ static gce_ins_action_t inspector_action_at(const gce_rect_t *panel, bool has_vi
         if (gce_rect_contains(&vp, mx, my)) return GCE_INS_ACT_VOL_INC;
         y += 28;
     }
+    if (has_video || has_audio) {
+        y += 18; /* "Fade" label */
+        gce_rect_t fim, fip; inspector_layout_row(panel, y, &fim, &fip);
+        if (gce_rect_contains(&fim, mx, my)) return GCE_INS_ACT_FADE_IN_DEC;
+        if (gce_rect_contains(&fip, mx, my)) return GCE_INS_ACT_FADE_IN_INC;
+        /* color button to the left of minus */
+        { gce_rect_t cb = {panel->x + 108, y - 14, 58, 18};
+          if (gce_rect_contains(&cb, mx, my)) return GCE_INS_ACT_FADE_IN_COLOR; }
+        y += 28;
+        gce_rect_t fom, fop; inspector_layout_row(panel, y, &fom, &fop);
+        if (gce_rect_contains(&fom, mx, my)) return GCE_INS_ACT_FADE_OUT_DEC;
+        if (gce_rect_contains(&fop, mx, my)) return GCE_INS_ACT_FADE_OUT_INC;
+        { gce_rect_t cb = {panel->x + 108, y - 14, 58, 18};
+          if (gce_rect_contains(&cb, mx, my)) return GCE_INS_ACT_FADE_OUT_COLOR; }
+        y += 28;
+    }
     return GCE_INS_ACT_NONE;
 }
 
 static void undo_push(gce_ui_app_t *app);
+
+static bool effect_handle_click(gce_ui_app_t *app, const gce_ui_layout_t *l, int mx, int my) {
+    if (!app || !l) return false;
+    const gce_rect_t *r = &l->essential_sound;
+    if (!gce_rect_contains(r, mx, my)) return false;
+    if (app->right_tab != GCE_RIGHT_TAB_EFFECT) return false;
+    gce_tl_clip_t *ev=NULL,*ea=NULL; inspector_get_targets(app,&ev,&ea);
+    if (!ev) { app->chroma_pick_mode = false; return false; }
+    int y = r->y + 70 + 22; /* after title */
+    /* Enable */
+    { gce_rect_t b = {r->x + r->w - 72, y - 14, 60, 22};
+      if (gce_rect_contains(&b, mx, my)) { undo_push(app); ev->chroma_enabled = !ev->chroma_enabled; snprintf(app->status_msg,sizeof(app->status_msg),"Chroma Key: %s", ev->chroma_enabled?"On":"Off"); return true; } }
+    y += 30;
+    /* Color pick */
+    { gce_rect_t b = {r->x + r->w - 72, y - 14, 60, 22};
+      if (gce_rect_contains(&b, mx, my)) { app->chroma_pick_mode = !app->chroma_pick_mode; snprintf(app->status_msg,sizeof(app->status_msg), app->chroma_pick_mode?"Chroma pick: click preview":"Chroma pick off"); return true; } }
+    y += 30;
+    /* Similarity */
+    { gce_rect_t m,p; inspector_layout_row(r,y,&m,&p);
+      if (gce_rect_contains(&m,mx,my)) { undo_push(app); ev->chroma_similarity -= 0.02f; if (ev->chroma_similarity < 0.0f) ev->chroma_similarity=0.0f; snprintf(app->status_msg,sizeof(app->status_msg),"Chroma similarity: %.0f%%", ev->chroma_similarity*100.0f); return true; }
+      if (gce_rect_contains(&p,mx,my)) { undo_push(app); ev->chroma_similarity += 0.02f; if (ev->chroma_similarity > 1.0f) ev->chroma_similarity=1.0f; snprintf(app->status_msg,sizeof(app->status_msg),"Chroma similarity: %.0f%%", ev->chroma_similarity*100.0f); return true; } }
+    y += 28;
+    /* Blend */
+    { gce_rect_t m,p; inspector_layout_row(r,y,&m,&p);
+      if (gce_rect_contains(&m,mx,my)) { undo_push(app); ev->chroma_blend -= 0.02f; if (ev->chroma_blend < 0.0f) ev->chroma_blend=0.0f; snprintf(app->status_msg,sizeof(app->status_msg),"Chroma blend: %.0f%%", ev->chroma_blend*100.0f); return true; }
+      if (gce_rect_contains(&p,mx,my)) { undo_push(app); ev->chroma_blend += 0.02f; if (ev->chroma_blend > 1.0f) ev->chroma_blend=1.0f; snprintf(app->status_msg,sizeof(app->status_msg),"Chroma blend: %.0f%%", ev->chroma_blend*100.0f); return true; } }
+    return false;
+}
 
 static bool inspector_handle_click(gce_ui_app_t *app, const gce_ui_layout_t *l, int mx, int my) {
     if (!app || !l) return false;
@@ -571,7 +810,7 @@ static bool inspector_handle_click(gce_ui_app_t *app, const gce_ui_layout_t *l, 
     gce_tl_clip_t *v = NULL, *a = NULL;
     inspector_get_targets(app, &v, &a);
     if (!v && !a) return false;
-    gce_ins_action_t act = inspector_action_at(panel, v != NULL, a != NULL, mx, my);
+    gce_ins_action_t act = inspector_action_at(panel, v != NULL, a != NULL, mx, my, app->inspector_scroll_y);
     if (act == GCE_INS_ACT_NONE) return false;
     undo_push(app);
     if (act == GCE_INS_ACT_FLIP_H && v) { v->flip_h = !v->flip_h; snprintf(app->status_msg, sizeof(app->status_msg), "Flip H: %s", v->flip_h ? "On" : "Off"); }
@@ -582,34 +821,125 @@ static bool inspector_handle_click(gce_ui_app_t *app, const gce_ui_layout_t *l, 
     else if (act == GCE_INS_ACT_POS_Y_INC && v) { v->pos_y += 10.0f; snprintf(app->status_msg, sizeof(app->status_msg), "Pos Y: %.0f", v->pos_y); }
     else if (act == GCE_INS_ACT_VOL_DEC && a) { a->volume -= 0.01f; if (a->volume < 0.0f) a->volume = 0.0f; snprintf(app->status_msg, sizeof(app->status_msg), "Volume: %.0f%%", a->volume * 100.0f); }
     else if (act == GCE_INS_ACT_VOL_INC && a) { a->volume += 0.01f; if (a->volume > 2.0f) a->volume = 2.0f; snprintf(app->status_msg, sizeof(app->status_msg), "Volume: %.0f%%", a->volume * 100.0f); }
+    else if (act == GCE_INS_ACT_FADE_IN_DEC || act == GCE_INS_ACT_FADE_IN_INC) {
+        int delta = (act == GCE_INS_ACT_FADE_IN_DEC) ? -100 : 100;
+        gce_tl_clip_t *primary = gce_ui_timeline_find_clip(&app->timeline, app->timeline.selected_clip_id);
+        gce_tl_clip_t *t = (primary && primary->kind == GCE_TL_CLIP_AUDIO) ? a : (v ? v : a);
+        if (t) { t->fade_in_ms += delta; if (t->fade_in_ms < 0) t->fade_in_ms = 0; if (t->fade_in_ms > 10000) t->fade_in_ms = 10000; snprintf(app->status_msg, sizeof(app->status_msg), "Fade In: %.1fs", (double)t->fade_in_ms / 1000.0); }
+    }
+    else if (act == GCE_INS_ACT_FADE_OUT_DEC || act == GCE_INS_ACT_FADE_OUT_INC) {
+        int delta = (act == GCE_INS_ACT_FADE_OUT_DEC) ? -100 : 100;
+        gce_tl_clip_t *primary = gce_ui_timeline_find_clip(&app->timeline, app->timeline.selected_clip_id);
+        gce_tl_clip_t *t = (primary && primary->kind == GCE_TL_CLIP_AUDIO) ? a : (v ? v : a);
+        if (t) { t->fade_out_ms += delta; if (t->fade_out_ms < 0) t->fade_out_ms = 0; if (t->fade_out_ms > 10000) t->fade_out_ms = 10000; snprintf(app->status_msg, sizeof(app->status_msg), "Fade Out: %.1fs", (double)t->fade_out_ms / 1000.0); }
+    }
+    else if (act == GCE_INS_ACT_FADE_IN_COLOR || act == GCE_INS_ACT_FADE_OUT_COLOR) {
+        app->fade_color_picker = (act == GCE_INS_ACT_FADE_IN_COLOR) ? 1 : 2;
+        snprintf(app->status_msg, sizeof(app->status_msg), "Select %s color", act == GCE_INS_ACT_FADE_IN_COLOR ? "Fade In" : "Fade Out");
+    }
+    else if (act == GCE_INS_ACT_OPACITY_DEC && v) { v->opacity -= 0.05f; if (v->opacity < 0.0f) v->opacity = 0.0f; snprintf(app->status_msg, sizeof(app->status_msg), "Opacity: %.0f%%", v->opacity * 100.0f); }
+    else if (act == GCE_INS_ACT_OPACITY_INC && v) { v->opacity += 0.05f; if (v->opacity > 1.0f) v->opacity = 1.0f; snprintf(app->status_msg, sizeof(app->status_msg), "Opacity: %.0f%%", v->opacity * 100.0f); }
+    else if ((act == GCE_INS_ACT_SPEED_DEC || act == GCE_INS_ACT_SPEED_INC) && v) {
+        float delta = (act == GCE_INS_ACT_SPEED_DEC) ? -0.25f : 0.25f;
+        float old_speed = v->speed > 0.0f ? v->speed : 1.0f;
+        float new_speed = old_speed + delta;
+        if (new_speed < 0.25f) new_speed = 0.25f;
+        if (new_speed > 4.0f) new_speed = 4.0f;
+        if (new_speed != old_speed) {
+            int ids[8]; int n = 0; ids[n++] = v->id;
+            if (v->link_group_id > 0) {
+                for (int i = 0; i < app->timeline.clip_count && n < 8; ++i) {
+                    gce_tl_clip_t *cc = &app->timeline.clips[i];
+                    if (cc->link_group_id == v->link_group_id && cc->id != v->id) ids[n++] = cc->id;
+                }
+            }
+            for (int k = 0; k < n; ++k) {
+                gce_tl_clip_t *cc = gce_ui_timeline_find_clip(&app->timeline, ids[k]);
+                if (!cc) continue;
+                float cc_old = cc->speed > 0.0f ? cc->speed : 1.0f;
+                int64_t src_dur = (int64_t)((double)cc->duration_ms * (double)cc_old);
+                int64_t nd = (int64_t)((double)src_dur / (double)new_speed);
+                if (nd < 100) nd = 100;
+                cc->duration_ms = nd;
+                cc->speed = new_speed;
+                gce_project_debug_log(&app->project, "SPEED clip=%d asset=%d %.2fx->%.2fx src_dur=%lld new_dur=%lld src_in=%lld", cc->id, cc->asset_id, cc_old, new_speed, (long long)src_dur, (long long)nd, (long long)cc->source_in_ms);
+            }
+            snprintf(app->status_msg, sizeof(app->status_msg), "Speed: %.2fx", new_speed);
+        }
+    }
+    else if ((act == GCE_INS_ACT_ZOOM_DEC || act == GCE_INS_ACT_ZOOM_INC) && v) {
+        float delta = (act == GCE_INS_ACT_ZOOM_DEC) ? -0.05f : 0.05f;
+        float z = v->zoom > 0.0f ? v->zoom : 1.0f;
+        z += delta; if (z < 0.1f) z = 0.1f; if (z > 10.0f) z = 10.0f;
+        v->zoom = z;
+        snprintf(app->status_msg, sizeof(app->status_msg), "Zoom: %.0f%%", v->zoom * 100.0f);
+    }
+    else if ((act == GCE_INS_ACT_SCALE_X_DEC || act == GCE_INS_ACT_SCALE_X_INC) && v) {
+        float delta = (act == GCE_INS_ACT_SCALE_X_DEC) ? -0.05f : 0.05f;
+        float sx = v->scale_x > 0.0f ? v->scale_x : 1.0f;
+        sx += delta; if (sx < 0.1f) sx = 0.1f; if (sx > 10.0f) sx = 10.0f;
+        v->scale_x = sx;
+        snprintf(app->status_msg, sizeof(app->status_msg), "Scale X: %.2f", v->scale_x);
+    }
+    else if ((act == GCE_INS_ACT_SCALE_Y_DEC || act == GCE_INS_ACT_SCALE_Y_INC) && v) {
+        float delta = (act == GCE_INS_ACT_SCALE_Y_DEC) ? -0.05f : 0.05f;
+        float sy = v->scale_y > 0.0f ? v->scale_y : 1.0f;
+        sy += delta; if (sy < 0.1f) sy = 0.1f; if (sy > 10.0f) sy = 10.0f;
+        v->scale_y = sy;
+        snprintf(app->status_msg, sizeof(app->status_msg), "Scale Y: %.2f", v->scale_y);
+    }
+    else if ((act >= GCE_INS_ACT_CROP_L_DEC && act <= GCE_INS_ACT_CROP_B_INC) && v) {
+        float delta = 0.01f;
+        if (act==GCE_INS_ACT_CROP_L_DEC || act==GCE_INS_ACT_CROP_R_DEC || act==GCE_INS_ACT_CROP_T_DEC || act==GCE_INS_ACT_CROP_B_DEC) delta = -0.01f;
+        float *fp = NULL; const char *name = "";
+        if (act==GCE_INS_ACT_CROP_L_DEC||act==GCE_INS_ACT_CROP_L_INC) { fp=&v->crop_l; name="Crop L"; }
+        else if (act==GCE_INS_ACT_CROP_R_DEC||act==GCE_INS_ACT_CROP_R_INC) { fp=&v->crop_r; name="Crop R"; }
+        else if (act==GCE_INS_ACT_CROP_T_DEC||act==GCE_INS_ACT_CROP_T_INC) { fp=&v->crop_t; name="Crop T"; }
+        else { fp=&v->crop_b; name="Crop B"; }
+        if (fp) {
+            *fp += delta;
+            if (*fp < 0.0f) *fp = 0.0f;
+            if (*fp > 0.99f) *fp = 0.99f;
+            if (v->crop_l + v->crop_r > 0.99f) { if (fp==&v->crop_l) v->crop_l = 0.99f - v->crop_r; else if (fp==&v->crop_r) v->crop_r = 0.99f - v->crop_l; }
+            if (v->crop_t + v->crop_b > 0.99f) { if (fp==&v->crop_t) v->crop_t = 0.99f - v->crop_b; else if (fp==&v->crop_b) v->crop_b = 0.99f - v->crop_t; }
+            snprintf(app->status_msg, sizeof(app->status_msg), "%s: %.0f%%", name, *fp * 100.0f);
+        }
+    }
     return true;
 }
 
-static void draw_right_panel(Display *dpy, Drawable d, GC gc, const gce_ui_layout_t *l, const gce_ui_app_t *app, const gce_theme_t *theme) {
+static void draw_right_panel(Display *dpy, Drawable d, GC gc, const gce_ui_layout_t *l, gce_ui_app_t *app, const gce_theme_t *theme) {
     unsigned long fb = WhitePixel(dpy, DefaultScreen(dpy));
     const gce_rect_t *r = &l->essential_sound;
     draw_panel(dpy, d, gc, r, "Inspector / Effects", theme, fb);
 
-    draw_button(dpy, d, gc, &l->right_tab_inspector, "Inspector", theme, app->right_tab == GCE_RIGHT_TAB_INSPECTOR);
-    draw_button(dpy, d, gc, &l->right_tab_effect, "Effect", theme, app->right_tab == GCE_RIGHT_TAB_EFFECT);
+    draw_button(dpy, d, gc, &l->right_tab_inspector, gnuchan_lang_t("ve_inspector"), theme, app->right_tab == GCE_RIGHT_TAB_INSPECTOR);
+    draw_button(dpy, d, gc, &l->right_tab_effect, gnuchan_lang_t("ve_effect"), theme, app->right_tab == GCE_RIGHT_TAB_EFFECT);
 
     if (app->right_tab == GCE_RIGHT_TAB_INSPECTOR) {
         const gce_tl_clip_t *v = NULL, *a = NULL;
         inspector_get_targets_const(app, &v, &a);
-        int y = r->y + 70;
+        int content_top = r->y + 70;
+        int content_bottom = r->y + r->h - 8;
+        int content_h = content_bottom - content_top;
+        if (content_h < 20) content_h = 20;
+        int y = content_top - app->inspector_scroll_y;
+        XRectangle clip = {(short)(r->x + 1), (short)content_top, (unsigned short)(r->w - 2), (unsigned short)content_h};
+        XSetClipRectangles(dpy, gc, 0, 0, &clip, 1, Unsorted);
         XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
-        draw_text(dpy, d, gc, r->x + 12, y, "Inspector");
+        draw_text(dpy, d, gc, r->x + 12, y, gnuchan_lang_t("ve_inspector"));
         y += 20;
         if (!v && !a) {
             XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
-            draw_text(dpy, d, gc, r->x + 12, y + 2, "No selection");
-            draw_text(dpy, d, gc, r->x + 12, y + 24, "Select a clip on timeline.");
+            draw_text(dpy, d, gc, r->x + 12, y + 2, gnuchan_lang_t("ve_no_selection"));
+            draw_text(dpy, d, gc, r->x + 12, y + 24, gnuchan_lang_t("ve_select_clip"));
+            XSetClipMask(dpy, gc, None);
             return;
         }
 
         if (v) {
             XSetForeground(dpy, gc, color_pixel(dpy, theme->accent, fb));
-            draw_text(dpy, d, gc, r->x + 12, y, "Transform (Video/Image)");
+            draw_text(dpy, d, gc, r->x + 12, y, gnuchan_lang_t("ve_transform"));
             y += 18;
 
             /* Flip H */
@@ -642,7 +972,78 @@ static void draw_right_panel(Display *dpy, Drawable d, GC gc, const gce_ui_layou
                 gce_rect_t mm, pp; inspector_layout_row(r, y, &mm, &pp);
                 draw_button(dpy, d, gc, &mm, "-", theme, false);
                 draw_button(dpy, d, gc, &pp, "+", theme, false);
-                y += 34;
+                y += 28;
+            }
+            /* Opacity */
+            {
+                char lbl[64]; snprintf(lbl, sizeof(lbl), "Opacity: %.0f%%", v->opacity * 100.0f);
+                XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
+                draw_text(dpy, d, gc, r->x + 12, y, lbl);
+                gce_rect_t om, op; inspector_layout_row(r, y, &om, &op);
+                draw_button(dpy, d, gc, &om, "-", theme, false);
+                draw_button(dpy, d, gc, &op, "+", theme, false);
+                y += 28;
+            }
+            /* Speed */
+            {
+                char lbl[64]; snprintf(lbl, sizeof(lbl), "Speed: %.2fx", v->speed > 0.0f ? v->speed : 1.0f);
+                XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
+                draw_text(dpy, d, gc, r->x + 12, y, lbl);
+                gce_rect_t sm, sp; inspector_layout_row(r, y, &sm, &sp);
+                draw_button(dpy, d, gc, &sm, "-", theme, false);
+                draw_button(dpy, d, gc, &sp, "+", theme, false);
+                y += 28;
+            }
+            /* Zoom */
+            {
+                char lbl[64]; snprintf(lbl, sizeof(lbl), "Zoom: %.0f%%", (v->zoom > 0.0f ? v->zoom : 1.0f) * 100.0f);
+                XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
+                draw_text(dpy, d, gc, r->x + 12, y, lbl);
+                gce_rect_t zm, zp; inspector_layout_row(r, y, &zm, &zp);
+                draw_button(dpy, d, gc, &zm, "-", theme, false);
+                draw_button(dpy, d, gc, &zp, "+", theme, false);
+                y += 28;
+            }
+            /* Scale X */
+            {
+                char lbl[64]; snprintf(lbl, sizeof(lbl), "Scale X: %.2f", v->scale_x > 0.0f ? v->scale_x : 1.0f);
+                XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
+                draw_text(dpy, d, gc, r->x + 12, y, lbl);
+                gce_rect_t sxm, sxp; inspector_layout_row(r, y, &sxm, &sxp);
+                draw_button(dpy, d, gc, &sxm, "-", theme, false);
+                draw_button(dpy, d, gc, &sxp, "+", theme, false);
+                y += 28;
+            }
+            /* Scale Y */
+            {
+                char lbl[64]; snprintf(lbl, sizeof(lbl), "Scale Y: %.2f", v->scale_y > 0.0f ? v->scale_y : 1.0f);
+                XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
+                draw_text(dpy, d, gc, r->x + 12, y, lbl);
+                gce_rect_t sym, syp; inspector_layout_row(r, y, &sym, &syp);
+                draw_button(dpy, d, gc, &sym, "-", theme, false);
+                draw_button(dpy, d, gc, &syp, "+", theme, false);
+                y += 28;
+            }
+            /* Crop */
+            {
+                char lbl[64]; snprintf(lbl, sizeof(lbl), "Crop L: %.0f%%", v->crop_l * 100.0f);
+                XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb)); draw_text(dpy, d, gc, r->x + 12, y, lbl);
+                gce_rect_t a,b; inspector_layout_row(r, y, &a, &b); draw_button(dpy, d, gc, &a, "-", theme, false); draw_button(dpy, d, gc, &b, "+", theme, false); y += 28;
+            }
+            {
+                char lbl[64]; snprintf(lbl, sizeof(lbl), "Crop R: %.0f%%", v->crop_r * 100.0f);
+                XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb)); draw_text(dpy, d, gc, r->x + 12, y, lbl);
+                gce_rect_t a,b; inspector_layout_row(r, y, &a, &b); draw_button(dpy, d, gc, &a, "-", theme, false); draw_button(dpy, d, gc, &b, "+", theme, false); y += 28;
+            }
+            {
+                char lbl[64]; snprintf(lbl, sizeof(lbl), "Crop T: %.0f%%", v->crop_t * 100.0f);
+                XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb)); draw_text(dpy, d, gc, r->x + 12, y, lbl);
+                gce_rect_t a,b; inspector_layout_row(r, y, &a, &b); draw_button(dpy, d, gc, &a, "-", theme, false); draw_button(dpy, d, gc, &b, "+", theme, false); y += 28;
+            }
+            {
+                char lbl[64]; snprintf(lbl, sizeof(lbl), "Crop B: %.0f%%", v->crop_b * 100.0f);
+                XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb)); draw_text(dpy, d, gc, r->x + 12, y, lbl);
+                gce_rect_t a,b; inspector_layout_row(r, y, &a, &b); draw_button(dpy, d, gc, &a, "-", theme, false); draw_button(dpy, d, gc, &b, "+", theme, false); y += 34;
             }
         }
 
@@ -658,12 +1059,136 @@ static void draw_right_panel(Display *dpy, Drawable d, GC gc, const gce_ui_layou
             draw_button(dpy, d, gc, &pp, "+", theme, false);
             y += 28;
         }
+        if (v || a) {
+            const gce_tl_clip_t *primary = gce_ui_timeline_find_clip_const(&app->timeline, app->timeline.selected_clip_id);
+            const gce_tl_clip_t *fc = (primary && primary->kind == GCE_TL_CLIP_AUDIO) ? (a ? a : v) : (v ? v : a);
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->accent, fb));
+            draw_text(dpy, d, gc, r->x + 12, y, "Fade");
+            y += 18;
+            char fl[64]; snprintf(fl, sizeof(fl), "Fade In: %.1fs", (double)fc->fade_in_ms / 1000.0);
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
+            draw_text(dpy, d, gc, r->x + 12, y, fl);
+            { gce_rect_t cb = {r->x + 108, y - 14, 58, 18}; draw_button(dpy, d, gc, &cb, fade_color_name(fc->fade_in_color), theme, app->fade_color_picker == 1); }
+            gce_rect_t fim, fip; inspector_layout_row(r, y, &fim, &fip);
+            draw_button(dpy, d, gc, &fim, "-", theme, false);
+            draw_button(dpy, d, gc, &fip, "+", theme, false);
+            y += 28;
+            char fo[64]; snprintf(fo, sizeof(fo), "Fade Out: %.1fs", (double)fc->fade_out_ms / 1000.0);
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
+            draw_text(dpy, d, gc, r->x + 12, y, fo);
+            { gce_rect_t cb = {r->x + 108, y - 14, 58, 18}; draw_button(dpy, d, gc, &cb, fade_color_name(fc->fade_out_color), theme, app->fade_color_picker == 2); }
+            gce_rect_t fom, fop; inspector_layout_row(r, y, &fom, &fop);
+            draw_button(dpy, d, gc, &fom, "-", theme, false);
+            draw_button(dpy, d, gc, &fop, "+", theme, false);
+            y += 28;
+        }
+
+        int content_end = y + app->inspector_scroll_y;
+        int total_content = content_end - content_top;
+        app->inspector_content_h = total_content;
+        if (app->inspector_scroll_y < 0) app->inspector_scroll_y = 0;
+        if (total_content > content_h && app->inspector_scroll_y > total_content - content_h)
+            app->inspector_scroll_y = total_content - content_h;
+        if (total_content <= content_h) app->inspector_scroll_y = 0;
+        XSetClipMask(dpy, gc, None);
+        if (total_content > content_h) {
+            int sb_x = r->x + r->w - 8;
+            int sb_y = content_top;
+            int sb_w = 4;
+            int sb_h = content_h;
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->border, fb));
+            XFillRectangle(dpy, d, gc, sb_x, sb_y, (unsigned)sb_w, (unsigned)sb_h);
+            int thumb_h = sb_h * content_h / total_content;
+            if (thumb_h < 20) thumb_h = 20;
+            int max_scroll = total_content - content_h;
+            int scroll = app->inspector_scroll_y;
+            int thumb_y = sb_y + (sb_h - thumb_h) * scroll / (max_scroll > 0 ? max_scroll : 1);
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->accent, fb));
+            XFillRectangle(dpy, d, gc, sb_x, thumb_y, (unsigned)sb_w, (unsigned)thumb_h);
+        }
     } else {
-        int y = r->y + 70;
-        XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
-        draw_text(dpy, d, gc, r->x + 12, y, "Effects");
-        draw_text(dpy, d, gc, r->x + 12, y + 22, "No effects applied");
-        draw_text(dpy, d, gc, r->x + 12, y + 44, "Effect controls will appear here.");
+        int content_top = r->y + 70;
+        int content_bottom = r->y + r->h - 8;
+        int content_h = content_bottom - content_top;
+        if (content_h < 20) content_h = 20;
+        int y = content_top - app->inspector_scroll_y;
+        XRectangle clip = {(short)(r->x + 1), (short)content_top, (unsigned short)(r->w - 2), (unsigned short)content_h};
+        XSetClipRectangles(dpy, gc, 0, 0, &clip, 1, Unsorted);
+        const gce_tl_clip_t *ev=NULL,*ea=NULL; inspector_get_targets_const(app,&ev,&ea);
+        XSetForeground(dpy, gc, color_pixel(dpy, theme->accent, fb));
+        draw_text(dpy, d, gc, r->x + 12, y, "Chroma Key"); y += 22;
+        if (ev) {
+            char lbl[96];
+            snprintf(lbl, sizeof(lbl), "Enable: %s", ev->chroma_enabled ? "On" : "Off");
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb)); draw_text(dpy, d, gc, r->x + 12, y, lbl);
+            { gce_rect_t b = {r->x + r->w - 72, y - 14, 60, 22}; draw_button(dpy, d, gc, &b, ev->chroma_enabled ? "Disable" : "Enable", theme, ev->chroma_enabled); }
+            y += 30;
+            snprintf(lbl, sizeof(lbl), "Color: #%06X", (unsigned)(ev->chroma_color & 0xFFFFFFu));
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb)); draw_text(dpy, d, gc, r->x + 12, y, lbl);
+            { gce_rect_t sw = {r->x + 120, y - 14, 20, 20}; unsigned long sc = (unsigned long)(ev->chroma_color & 0xFFFFFFu); XSetForeground(dpy, gc, sc); XFillRectangle(dpy, d, gc, sw.x, sw.y, (unsigned)sw.w, (unsigned)sw.h); XSetForeground(dpy, gc, color_pixel(dpy, theme->border, fb)); XDrawRectangle(dpy, d, gc, sw.x, sw.y, (unsigned)sw.w, (unsigned)sw.h); }
+            { gce_rect_t b = {r->x + r->w - 72, y - 14, 60, 22}; draw_button(dpy, d, gc, &b, app->chroma_pick_mode ? "Picking" : "Pick", theme, app->chroma_pick_mode); }
+            y += 30;
+            snprintf(lbl, sizeof(lbl), "Similarity: %.0f%%", ev->chroma_similarity * 100.0f);
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb)); draw_text(dpy, d, gc, r->x + 12, y, lbl);
+            { gce_rect_t m,p; inspector_layout_row(r, y, &m, &p); draw_button(dpy, d, gc, &m, "-", theme, false); draw_button(dpy, d, gc, &p, "+", theme, false); }
+            y += 28;
+            snprintf(lbl, sizeof(lbl), "Blend: %.0f%%", ev->chroma_blend * 100.0f);
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb)); draw_text(dpy, d, gc, r->x + 12, y, lbl);
+            { gce_rect_t m,p; inspector_layout_row(r, y, &m, &p); draw_button(dpy, d, gc, &m, "-", theme, false); draw_button(dpy, d, gc, &p, "+", theme, false); }
+            y += 30;
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
+            draw_text(dpy, d, gc, r->x + 12, y, "Pick: click on preview");
+        } else {
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
+            draw_text(dpy, d, gc, r->x + 12, y, "Select a video/image clip");
+        }
+        int content_end = y + app->inspector_scroll_y;
+        int total_content = content_end - content_top;
+        app->inspector_content_h = total_content;
+        if (app->inspector_scroll_y < 0) app->inspector_scroll_y = 0;
+        if (total_content > content_h && app->inspector_scroll_y > total_content - content_h)
+            app->inspector_scroll_y = total_content - content_h;
+        if (total_content <= content_h) app->inspector_scroll_y = 0;
+        XSetClipMask(dpy, gc, None);
+        if (total_content > content_h) {
+            int sb_x = r->x + r->w - 8;
+            int sb_y = content_top;
+            int sb_w = 4;
+            int sb_h = content_h;
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->border, fb));
+            XFillRectangle(dpy, d, gc, sb_x, sb_y, (unsigned)sb_w, (unsigned)sb_h);
+            int thumb_h = sb_h * content_h / total_content;
+            if (thumb_h < 20) thumb_h = 20;
+            int max_scroll = total_content - content_h;
+            int scroll = app->inspector_scroll_y;
+            int thumb_y = sb_y + (sb_h - thumb_h) * scroll / (max_scroll > 0 ? max_scroll : 1);
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->accent, fb));
+            XFillRectangle(dpy, d, gc, sb_x, thumb_y, (unsigned)sb_w, (unsigned)thumb_h);
+        }
+    }
+
+    if (app->fade_color_picker != 0) {
+        const gce_tl_clip_t *v2=NULL,*a2=NULL; inspector_get_targets_const(app,&v2,&a2);
+        const gce_tl_clip_t *fc = v2 ? v2 : a2;
+        uint32_t cur = 0;
+        if (fc) cur = (app->fade_color_picker == 1) ? fc->fade_in_color : fc->fade_out_color;
+        gce_rect_t pr = fade_color_popup_rect(r);
+        fill_rect(dpy, d, gc, &pr, theme->panel_alt, fb);
+        XSetForeground(dpy, gc, color_pixel(dpy, theme->border, fb));
+        XDrawRectangle(dpy, d, gc, pr.x, pr.y, (unsigned)pr.w, (unsigned)pr.h);
+        for (int i = 0; i < K_FADE_COLOR_N; ++i) {
+            gce_rect_t ir = {pr.x + 4, pr.y + 4 + i * 22, pr.w - 8, 20};
+            bool sel = (k_fade_colors[i].color == cur);
+            if (sel) { fill_rect(dpy, d, gc, &ir, theme->accent_soft, fb); }
+            gce_rect_t sw = {ir.x + 4, ir.y + 3, 14, 14};
+            unsigned long sc = (unsigned long)(k_fade_colors[i].color & 0xFFFFFFu);
+            XSetForeground(dpy, gc, sc);
+            XFillRectangle(dpy, d, gc, sw.x, sw.y, (unsigned)sw.w, (unsigned)sw.h);
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->border, fb));
+            XDrawRectangle(dpy, d, gc, sw.x, sw.y, (unsigned)sw.w, (unsigned)sw.h);
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
+            draw_text(dpy, d, gc, ir.x + 24, ir.y + 14, k_fade_colors[i].name);
+        }
     }
 }
 
@@ -725,7 +1250,6 @@ static bool timeline_wave_cb(void *ctx, int asset_id, int64_t src_ms, int64_t du
 static void draw_timeline_panel(Display *dpy, Drawable d, GC gc, const gce_ui_layout_t *l, gce_ui_app_t *app, gce_preview_t *pv, const gce_theme_t *theme) {
     unsigned long fb = WhitePixel(dpy, DefaultScreen(dpy));
     draw_panel(dpy, d, gc, &l->timeline_panel, "Timeline", theme, fb);
-    gce_ui_timeline_set_bounds(&app->timeline, l->timeline_tracks.x, l->timeline_tracks.y, l->timeline_tracks.w, l->timeline_tracks.h);
     app->timeline.playhead_ms = app->current_time_ms;
     XSetForeground(dpy, gc, color_pixel(dpy, theme->border, fb));
     gce_wave_ctx_t wctx = {pv, &app->project};
@@ -742,30 +1266,16 @@ static void draw_settings_panel(Display *dpy, Drawable d, GC gc, const gce_ui_la
     XDrawRectangle(dpy, d, gc, p->x, p->y, p->w, p->h);
     XDrawLine(dpy, d, gc, p->x, p->y + 30, p->x + p->w, p->y + 30);
     XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
-    draw_text(dpy, d, gc, p->x + 10, p->y + 20, "Settings");
-
-    /* Theme colors */
+    draw_text(dpy, d, gc, p->x + 10, p->y + 20, gnuchan_lang_t("ve_settings"));
     XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
-    draw_text(dpy, d, gc, p->x + 10, p->y + 46, "Theme Colors");
-    for (int i = 0; i < GCE_THEME_COUNT; ++i) {
-        gce_rect_t item; settings_theme_item_rect(p, i, &item);
-        const gce_theme_t *it = gce_theme_get(i);
-        bool selected = (i == app->theme_index);
-        fill_rect(dpy, d, gc, &item, selected ? it->accent : it->panel, fb);
-        XSetForeground(dpy, gc, color_pixel(dpy, it->accent_soft, fb));
-        XDrawRectangle(dpy, d, gc, item.x, item.y, item.w, item.h);
-        gce_rect_t sw = {item.x + 6, item.y + 5, 14, 14};
-        fill_rect(dpy, d, gc, &sw, it->accent, fb);
-        XSetForeground(dpy, gc, color_pixel(dpy, selected ? it->bg : it->text, fb));
-        draw_text(dpy, d, gc, item.x + 28, item.y + 16, it->name);
-    }
+    draw_text(dpy, d, gc, p->x + 10, p->y + 46, "Theme is controlled by GnuChanSettings (ThemeColor).");
 
     /* Canvas/output aspect ratio */
-    int themes_bottom = p->y + 36 + GCE_THEME_COUNT * 28;
+    int section_top = p->y + 56;
     XSetForeground(dpy, gc, color_pixel(dpy, theme->border, fb));
-    XDrawLine(dpy, d, gc, p->x + 8, themes_bottom + 4, p->x + p->w - 8, themes_bottom + 4);
+    XDrawLine(dpy, d, gc, p->x + 8, section_top + 4, p->x + p->w - 8, section_top + 4);
     XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
-    draw_text(dpy, d, gc, p->x + 10, themes_bottom + 18, "Output Canvas (Aspect Ratio)");
+    draw_text(dpy, d, gc, p->x + 10, section_top + 18, "Output Canvas (Aspect Ratio)");
     const gce_canvas_opt_t *copts = gce_canvas_options();
     for (int i = 0; i < GCE_CANVAS_COUNT; ++i) {
         gce_rect_t item; settings_canvas_item_rect(p, i, &item);
@@ -778,7 +1288,7 @@ static void draw_settings_panel(Display *dpy, Drawable d, GC gc, const gce_ui_la
     }
 
     /* Resolution presets for selected aspect ratio */
-    int canvas_bottom = themes_bottom + 26 + GCE_CANVAS_COUNT * 24;
+    int canvas_bottom = p->y + 36 + 26 + GCE_CANVAS_COUNT * 24;
     XSetForeground(dpy, gc, color_pixel(dpy, theme->border, fb));
     XDrawLine(dpy, d, gc, p->x + 8, canvas_bottom + 4, p->x + p->w - 8, canvas_bottom + 4);
     XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
@@ -1068,23 +1578,48 @@ static void draw_prompt(Display *dpy, Drawable d, GC gc, const gce_ui_layout_t *
         XSetClipMask(dpy, gc, None);
 
         if (is_save) {
-            gce_rect_t input = {p.x + 12, list.y + list.h + 10, p.w - 24, 24};
+            gce_rect_t input = {p.x + 12, list.y + list.h + 24, p.w - 24, 26};
             XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
-            draw_text(dpy, d, gc, input.x, input.y - 4, "File name:");
+            draw_text(dpy, d, gc, input.x, input.y - 6, "File name:");
             fill_rect(dpy, d, gc, &input, theme->panel, fb);
-            XSetForeground(dpy, gc, color_pixel(dpy, theme->border, fb));
+            XSetForeground(dpy, gc, color_pixel(dpy, theme->accent, fb));
             XDrawRectangle(dpy, d, gc, input.x, input.y, input.w, input.h);
-            XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
-            char shown[GCE_MAX_PATH + 2];
-            snprintf(shown, sizeof(shown), "%s_", app->prompt_buf);
-            draw_text(dpy, d, gc, input.x + 8, input.y + 16, shown);
+            /* text with caret + selection */
+            int cursor = app->prompt_cursor; if (cursor < 0) cursor = 0; if (cursor > app->prompt_len) cursor = app->prompt_len;
+            int anch = app->prompt_sel_anchor;
+            int sel_a = (anch >= 0) ? (anch < cursor ? anch : cursor) : cursor;
+            int sel_b = (anch >= 0) ? (anch > cursor ? anch : cursor) : cursor;
+            bool has_sel = (anch >= 0 && sel_a != sel_b);
+            if (app->prompt_len == 0) {
+                XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
+                draw_text(dpy, d, gc, input.x + 8, input.y + 17, "Type file name...");
+            } else {
+                char s1[GCE_MAX_PATH+1], s2[GCE_MAX_PATH+1], s3[GCE_MAX_PATH+1];
+                snprintf(s1,sizeof(s1),"%.*s", sel_a, app->prompt_buf);
+                snprintf(s2,sizeof(s2),"%.*s", has_sel ? (sel_b-sel_a) : 0, app->prompt_buf + sel_a);
+                snprintf(s3,sizeof(s3),"%s", app->prompt_buf + sel_b);
+                int w1=0,h1=0,w2=0,h2=0; ui_text_extents(dpy,gc,s1,&w1,&h1); ui_text_extents(dpy,gc,s2,&w2,&h2);
+                if (has_sel) {
+                    gce_rect_t hl = {input.x + 8 + w1, input.y + 4, w2, input.h - 8};
+                    fill_rect(dpy, d, gc, &hl, theme->accent_soft, fb);
+                }
+                XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
+                draw_text(dpy, d, gc, input.x + 8, input.y + 17, s1);
+                if (has_sel) { XSetForeground(dpy, gc, color_pixel(dpy, theme->bg, fb)); draw_text(dpy, d, gc, input.x + 8 + w1, input.y + 17, s2); }
+                XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
+                draw_text(dpy, d, gc, input.x + 8 + w1 + w2, input.y + 17, s3);
+            }
+            int tw = 0, th = 0;
+            { char before[GCE_MAX_PATH+1]; snprintf(before,sizeof(before),"%.*s", cursor, app->prompt_buf); ui_text_extents(dpy, gc, before, &tw, &th); }
+            bool blink = ((now_ms() / 500) % 2) == 0;
+            if (blink) { XSetForeground(dpy, gc, color_pixel(dpy, theme->accent, fb)); XDrawLine(dpy, d, gc, input.x + 8 + tw, input.y + 4, input.x + 8 + tw, input.y + input.h - 4); }
             XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
             if (app->prompt_mode == GCE_PROMPT_NEW_PROJECT)
-                draw_text(dpy, d, gc, p.x + 12, p.y + p.h - 10, "Enter: create new project file in this folder (.gceproj).");
+                draw_text(dpy, d, gc, p.x + 12, p.y + p.h - 10, "Enter: create | Up: parent dir | Left/Right/Home/End | Esc: cancel");
             else if (app->prompt_mode == GCE_PROMPT_SAVE_PROJECT)
-                draw_text(dpy, d, gc, p.x + 12, p.y + p.h - 10, "Enter: save project file to selected folder (.gceproj). No video render.");
+                draw_text(dpy, d, gc, p.x + 12, p.y + p.h - 10, "Enter: save | Up: parent dir | Left/Right/Home/End | Esc: cancel");
             else
-                draw_text(dpy, d, gc, p.x + 12, p.y + p.h - 10, "Enter: save project copy to selected folder (.gceproj). No video render.");
+                draw_text(dpy, d, gc, p.x + 12, p.y + p.h - 10, "Enter: export | Up: parent dir | Left/Right/Home/End | Esc: cancel");
         } else {
             XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
             if (is_import)
@@ -1103,25 +1638,32 @@ static void draw_prompt(Display *dpy, Drawable d, GC gc, const gce_ui_layout_t *
     draw_text(dpy, d, gc, p->x + 12, p->y + 24, app->prompt_label);
     gce_rect_t input = {p->x + 12, p->y + 38, p->w - 24, 26};
     fill_rect(dpy, d, gc, &input, theme->panel, fb);
-    XSetForeground(dpy, gc, color_pixel(dpy, theme->border, fb));
+    XSetForeground(dpy, gc, color_pixel(dpy, theme->accent, fb));
     XDrawRectangle(dpy, d, gc, input.x, input.y, input.w, input.h);
-    XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb));
-    char shown[GCE_MAX_PATH + 2];
-    snprintf(shown, sizeof(shown), "%s_", app->prompt_buf);
-    draw_text(dpy, d, gc, input.x + 8, input.y + 17, shown);
-    XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
-    draw_text(dpy, d, gc, p->x + 12, p->y + 86, "Enter: Confirm | Esc: Cancel");
-}
-
-static int settings_item_at(const gce_ui_layout_t *l, const gce_ui_app_t *app, int mx, int my) {
-    if (!app->settings_open) return -1;
-    const gce_rect_t *p = &l->settings_panel;
-    if (!gce_rect_contains(p, mx, my)) return -1;
-    for (int i = 0; i < GCE_THEME_COUNT; ++i) {
-        gce_rect_t item; settings_theme_item_rect(p, i, &item);
-        if (gce_rect_contains(&item, mx, my)) return i;
+    int cursor = app->prompt_cursor; if (cursor < 0) cursor = 0; if (cursor > app->prompt_len) cursor = app->prompt_len;
+    int anch = app->prompt_sel_anchor;
+    int sel_a = (anch >= 0) ? (anch < cursor ? anch : cursor) : cursor;
+    int sel_b = (anch >= 0) ? (anch > cursor ? anch : cursor) : cursor;
+    bool has_sel = (anch >= 0 && sel_a != sel_b);
+    if (app->prompt_len == 0) {
+        XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
+        draw_text(dpy, d, gc, input.x + 8, input.y + 17, "Type here...");
+    } else {
+        char s1[GCE_MAX_PATH+1], s2[GCE_MAX_PATH+1], s3[GCE_MAX_PATH+1];
+        snprintf(s1,sizeof(s1),"%.*s", sel_a, app->prompt_buf);
+        snprintf(s2,sizeof(s2),"%.*s", has_sel ? (sel_b-sel_a) : 0, app->prompt_buf + sel_a);
+        snprintf(s3,sizeof(s3),"%s", app->prompt_buf + sel_b);
+        int w1=0,h1=0,w2=0,h2=0; ui_text_extents(dpy,gc,s1,&w1,&h1); ui_text_extents(dpy,gc,s2,&w2,&h2);
+        if (has_sel) { gce_rect_t hl = {input.x + 8 + w1, input.y + 4, w2, input.h - 8}; fill_rect(dpy, d, gc, &hl, theme->accent_soft, fb); }
+        XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb)); draw_text(dpy, d, gc, input.x + 8, input.y + 17, s1);
+        if (has_sel) { XSetForeground(dpy, gc, color_pixel(dpy, theme->bg, fb)); draw_text(dpy, d, gc, input.x + 8 + w1, input.y + 17, s2); }
+        XSetForeground(dpy, gc, color_pixel(dpy, theme->text, fb)); draw_text(dpy, d, gc, input.x + 8 + w1 + w2, input.y + 17, s3);
     }
-    return -1;
+    int tw = 0, th = 0; { char before[GCE_MAX_PATH+1]; snprintf(before,sizeof(before),"%.*s", cursor, app->prompt_buf); ui_text_extents(dpy, gc, before, &tw, &th); }
+    bool blink = ((now_ms() / 500) % 2) == 0;
+    if (blink) { XSetForeground(dpy, gc, color_pixel(dpy, theme->accent, fb)); XDrawLine(dpy, d, gc, input.x + 8 + tw, input.y + 4, input.x + 8 + tw, input.y + input.h - 4); }
+    XSetForeground(dpy, gc, color_pixel(dpy, theme->muted_text, fb));
+    draw_text(dpy, d, gc, p->x + 12, p->y + 86, "Enter: Confirm | Left/Right/Home/End | Esc: Cancel");
 }
 
 static int settings_canvas_item_at(const gce_ui_layout_t *l, const gce_ui_app_t *app, int mx, int my) {
@@ -1171,7 +1713,7 @@ static void draw_drag_overlay(Display *dpy, Drawable d, GC gc, const gce_ui_layo
             XDrawRectangle(dpy, d, gc, hl.x, hl.y, hl.w, hl.h);
             XDrawRectangle(dpy, d, gc, hl.x + 1, hl.y + 1, hl.w - 2, hl.h - 2);
             int64_t drop_ms = gce_ui_timeline_ms_from_x(&app->timeline, mx);
-            int64_t ghost_dur = (asset && asset->duration_ms > 0) ? asset->duration_ms : 5000;
+            int64_t ghost_dur = (asset && asset->duration_ms > 0) ? asset->duration_ms : 60000;
             int dx = gce_ui_timeline_x_from_ms(&app->timeline, drop_ms);
             int dx2 = gce_ui_timeline_x_from_ms(&app->timeline, drop_ms + ghost_dur);
             if (dx2 <= dx) dx2 = dx + 40;
@@ -1425,6 +1967,8 @@ static void prompt_open(gce_ui_app_t *app, gce_prompt_mode_t mode, const char *l
     snprintf(app->prompt_label, sizeof(app->prompt_label), "%s", label ? label : "");
     app->prompt_buf[0] = '\0';
     app->prompt_len = 0;
+    app->prompt_cursor = 0;
+    app->prompt_sel_anchor = -1;
     browser_clear_selection(app);
 
     if (mode == GCE_PROMPT_IMPORT_MEDIA) {
@@ -1463,6 +2007,8 @@ static void prompt_open(gce_ui_app_t *app, gce_prompt_mode_t mode, const char *l
         if (!base[0]) snprintf(base, sizeof(base), "Untitled Project.gceproj");
         snprintf(app->prompt_buf, sizeof(app->prompt_buf), "%s", base);
         app->prompt_len = (int)strlen(app->prompt_buf);
+        app->prompt_cursor = app->prompt_len;
+        app->prompt_sel_anchor = -1;
         return;
     }
 
@@ -1488,6 +2034,8 @@ static void prompt_open(gce_ui_app_t *app, gce_prompt_mode_t mode, const char *l
     /* text prompts */
     snprintf(app->prompt_buf, sizeof(app->prompt_buf), "%s", initial ? initial : "");
     app->prompt_len = (int)strlen(app->prompt_buf);
+    app->prompt_cursor = app->prompt_len;
+        app->prompt_sel_anchor = -1;
 }
 
 static void prompt_close(gce_ui_app_t *app) {
@@ -1496,6 +2044,8 @@ static void prompt_close(gce_ui_app_t *app) {
     app->prompt_label[0] = '\0';
     app->prompt_buf[0] = '\0';
     app->prompt_len = 0;
+    app->prompt_cursor = 0;
+    app->prompt_sel_anchor = -1;
 }
 
 static bool start_export_job(gce_ui_app_t *app, const char *path, int out_w, int out_h);
@@ -1678,6 +2228,7 @@ static void prompt_handle_key(gce_ui_app_t *app, XEvent *ev) {
     char buf[32];
     int n = XLookupString(&ev->xkey, buf, sizeof(buf), &keysym, NULL);
     bool ctrl = (ev->xkey.state & ControlMask) != 0;
+    bool shift = (ev->xkey.state & ShiftMask) != 0;
 
     if (keysym == XK_Escape) {
         snprintf(app->status_msg, sizeof(app->status_msg), "Cancelled");
@@ -1744,6 +2295,8 @@ static void prompt_handle_key(gce_ui_app_t *app, XEvent *ev) {
                         browser_path_join(path, sizeof(path), app->browser_dir, e->name);
                         snprintf(app->prompt_buf, sizeof(app->prompt_buf), "%s", path);
                         app->prompt_len = (int)strlen(app->prompt_buf);
+                        app->prompt_cursor = app->prompt_len;
+        app->prompt_sel_anchor = -1;
                         prompt_submit(app);
                         return;
                     }
@@ -1756,18 +2309,43 @@ static void prompt_handle_key(gce_ui_app_t *app, XEvent *ev) {
         }
 
         if (is_save) {
-            if (keysym == XK_Left) { browser_go_up(app); return; }
+            int *cur = &app->prompt_cursor; int *len = &app->prompt_len; int *anch = &app->prompt_sel_anchor;
+            int sel_a = (*anch >= 0) ? ((*anch < *cur) ? *anch : *cur) : *cur;
+            int sel_b = (*anch >= 0) ? ((*anch > *cur) ? *anch : *cur) : *cur;
+            bool has_sel = (*anch >= 0 && sel_a != sel_b);
+            if (ctrl && (keysym == XK_a || keysym == XK_A)) { *anch = 0; *cur = *len; return; }
+            if (keysym == XK_Up) { *anch = -1; browser_go_up(app); return; }
             if (keysym == XK_Return || keysym == XK_KP_Enter) { prompt_submit(app); return; }
-            if (keysym == XK_BackSpace) {
-                if (app->prompt_len > 0) app->prompt_buf[--app->prompt_len] = '\0';
+            if (keysym == XK_Left || keysym == XK_Right || keysym == XK_Home || keysym == XK_End) {
+                int new_cur = *cur;
+                if (keysym == XK_Left) new_cur = *cur > 0 ? *cur - 1 : 0;
+                if (keysym == XK_Right) new_cur = *cur < *len ? *cur + 1 : *len;
+                if (keysym == XK_Home) new_cur = 0;
+                if (keysym == XK_End) new_cur = *len;
+                if (shift) { if (*anch < 0) *anch = *cur; *cur = new_cur; if (*anch == *cur) *anch = -1; }
+                else { *anch = -1; *cur = new_cur; }
+                return;
+            }
+            if (keysym == XK_Delete || keysym == XK_BackSpace) {
+                if (has_sel) {
+                    memmove(app->prompt_buf + sel_a, app->prompt_buf + sel_b, (size_t)(*len - sel_b + 1));
+                    *len -= (sel_b - sel_a); *cur = sel_a; *anch = -1;
+                } else if (keysym == XK_BackSpace && *cur > 0) {
+                    memmove(app->prompt_buf + *cur - 1, app->prompt_buf + *cur, (size_t)(*len - *cur + 1));
+                    (*cur)--; (*len)--;
+                } else if (keysym == XK_Delete && *cur < *len) {
+                    memmove(app->prompt_buf + *cur, app->prompt_buf + *cur + 1, (size_t)(*len - *cur));
+                    (*len)--;
+                }
                 return;
             }
             if (n > 0) {
                 for (int i = 0; i < n; ++i) {
                     unsigned char c = (unsigned char)buf[i];
-                    if (c >= 32 && c < 127 && c != '/' && app->prompt_len < (int)sizeof(app->prompt_buf) - 1) {
-                        app->prompt_buf[app->prompt_len++] = (char)c;
-                        app->prompt_buf[app->prompt_len] = '\0';
+                    if (c >= 32 && c < 127 && c != '/' && *len < (int)sizeof(app->prompt_buf) - 1) {
+                        if (has_sel) { memmove(app->prompt_buf + sel_a, app->prompt_buf + sel_b, (size_t)(*len - sel_b + 1)); *len -= (sel_b - sel_a); *cur = sel_a; *anch = -1; has_sel = false; sel_a = sel_b = *cur; }
+                        memmove(app->prompt_buf + *cur + 1, app->prompt_buf + *cur, (size_t)(*len - *cur + 1));
+                        app->prompt_buf[*cur] = (char)c; (*cur)++; (*len)++;
                     }
                 }
             }
@@ -1777,22 +2355,44 @@ static void prompt_handle_key(gce_ui_app_t *app, XEvent *ev) {
         return;
     }
 
-    if (keysym == XK_Return || keysym == XK_KP_Enter) {
-        prompt_submit(app);
-        return;
-    }
-    if (keysym == XK_BackSpace) {
-        if (app->prompt_len > 0) {
-            app->prompt_buf[--app->prompt_len] = '\0';
+    {
+        int *cur = &app->prompt_cursor; int *len = &app->prompt_len; int *anch = &app->prompt_sel_anchor;
+        int sel_a = (*anch >= 0) ? ((*anch < *cur) ? *anch : *cur) : *cur;
+        int sel_b = (*anch >= 0) ? ((*anch > *cur) ? *anch : *cur) : *cur;
+        bool has_sel = (*anch >= 0 && sel_a != sel_b);
+        if (ctrl && (keysym == XK_a || keysym == XK_A)) { *anch = 0; *cur = *len; return; }
+        if (keysym == XK_Return || keysym == XK_KP_Enter) { prompt_submit(app); return; }
+        if (keysym == XK_Left || keysym == XK_Right || keysym == XK_Home || keysym == XK_End) {
+            int new_cur = *cur;
+            if (keysym == XK_Left) new_cur = *cur > 0 ? *cur - 1 : 0;
+            if (keysym == XK_Right) new_cur = *cur < *len ? *cur + 1 : *len;
+            if (keysym == XK_Home) new_cur = 0;
+            if (keysym == XK_End) new_cur = *len;
+            if (shift) { if (*anch < 0) *anch = *cur; *cur = new_cur; if (*anch == *cur) *anch = -1; }
+            else { *anch = -1; *cur = new_cur; }
+            return;
         }
-        return;
-    }
-    if (n > 0) {
-        for (int i = 0; i < n; ++i) {
-            unsigned char c = (unsigned char)buf[i];
-            if (c >= 32 && c < 127 && app->prompt_len < (int)sizeof(app->prompt_buf) - 1) {
-                app->prompt_buf[app->prompt_len++] = (char)c;
-                app->prompt_buf[app->prompt_len] = '\0';
+        if (keysym == XK_Delete || keysym == XK_BackSpace) {
+            if (has_sel) {
+                memmove(app->prompt_buf + sel_a, app->prompt_buf + sel_b, (size_t)(*len - sel_b + 1));
+                *len -= (sel_b - sel_a); *cur = sel_a; *anch = -1;
+            } else if (keysym == XK_BackSpace && *cur > 0) {
+                memmove(app->prompt_buf + *cur - 1, app->prompt_buf + *cur, (size_t)(*len - *cur + 1));
+                (*cur)--; (*len)--;
+            } else if (keysym == XK_Delete && *cur < *len) {
+                memmove(app->prompt_buf + *cur, app->prompt_buf + *cur + 1, (size_t)(*len - *cur));
+                (*len)--;
+            }
+            return;
+        }
+        if (n > 0) {
+            for (int i = 0; i < n; ++i) {
+                unsigned char c = (unsigned char)buf[i];
+                if (c >= 32 && c < 127 && *len < (int)sizeof(app->prompt_buf) - 1) {
+                    if (has_sel) { memmove(app->prompt_buf + sel_a, app->prompt_buf + sel_b, (size_t)(*len - sel_b + 1)); *len -= (sel_b - sel_a); *cur = sel_a; *anch = -1; has_sel = false; sel_a = sel_b = *cur; }
+                    memmove(app->prompt_buf + *cur + 1, app->prompt_buf + *cur, (size_t)(*len - *cur + 1));
+                    app->prompt_buf[*cur] = (char)c; (*cur)++; (*len)++;
+                }
             }
         }
     }
@@ -1925,6 +2525,18 @@ static void timeline_copy_selected(gce_ui_app_t *app) {
         it->pos_x = c->pos_x;
         it->pos_y = c->pos_y;
         it->volume = c->volume;
+        it->opacity = c->opacity;
+        it->speed = c->speed;
+        it->scale_x = c->scale_x; it->scale_y = c->scale_y; it->zoom = c->zoom;
+        it->crop_l = c->crop_l; it->crop_r = c->crop_r; it->crop_t = c->crop_t; it->crop_b = c->crop_b;
+        it->chroma_enabled = c->chroma_enabled;
+        it->chroma_color = c->chroma_color;
+        it->chroma_similarity = c->chroma_similarity;
+        it->chroma_blend = c->chroma_blend;
+        it->fade_in_ms = c->fade_in_ms;
+        it->fade_out_ms = c->fade_out_ms;
+        it->fade_in_color = c->fade_in_color;
+        it->fade_out_color = c->fade_out_color;
         snprintf(it->label, sizeof(it->label), "%s", c->label);
         it->local_link_id = 0;
         if (c->link_group_id > 0) {
@@ -2056,6 +2668,18 @@ static void timeline_paste(gce_ui_app_t *app) {
                 nc->pos_x = it->pos_x;
                 nc->pos_y = it->pos_y;
                 nc->volume = it->volume;
+                nc->opacity = it->opacity;
+                nc->speed = it->speed;
+                nc->scale_x = it->scale_x; nc->scale_y = it->scale_y; nc->zoom = it->zoom;
+                nc->crop_l = it->crop_l; nc->crop_r = it->crop_r; nc->crop_t = it->crop_t; nc->crop_b = it->crop_b;
+                nc->chroma_enabled = it->chroma_enabled;
+                nc->chroma_color = it->chroma_color;
+                nc->chroma_similarity = it->chroma_similarity;
+                nc->chroma_blend = it->chroma_blend;
+                nc->fade_in_ms = it->fade_in_ms;
+                nc->fade_out_ms = it->fade_out_ms;
+                nc->fade_in_color = it->fade_in_color;
+                nc->fade_out_color = it->fade_out_color;
             }
             pasted++;
             if (first_new_id < 0) first_new_id = nid;
@@ -2089,9 +2713,17 @@ static void timeline_cut_at_playhead(gce_ui_app_t *app) {
     if (!app) return;
     int64_t t = app->current_time_ms;
     int total = 0;
-    if (app->timeline.selected_clip_id >= 0) {
+
+    int sel_ids[128]; int sel_n = 0;
+    for (int i = 0; i < app->timeline.clip_count && sel_n < 128; ++i)
+        if (app->timeline.clips[i].selected) sel_ids[sel_n++] = app->timeline.clips[i].id;
+    if (sel_n == 0 && app->timeline.selected_clip_id >= 0)
+        sel_ids[sel_n++] = app->timeline.selected_clip_id;
+
+    if (sel_n > 0) {
         undo_push(app);
-        total = gce_ui_timeline_split_at(&app->timeline, app->timeline.selected_clip_id, t);
+        for (int i = 0; i < sel_n; ++i)
+            total += gce_ui_timeline_split_at(&app->timeline, sel_ids[i], t);
     } else if (app->timeline.selected_layer_index >= 0) {
         int li = app->timeline.selected_layer_index;
         int ids[64]; int n = 0;
@@ -2129,6 +2761,7 @@ typedef struct {
     float master_volume;
     bool master_muted;
     char out_path[GCE_MAX_PATH];
+    gce_preview_t *preview;
 } export_job_t;
 
 static void export_progress_cb(int percent, void *ud) {
@@ -2142,7 +2775,11 @@ static void export_progress_cb(int percent, void *ud) {
 static void *export_thread_main(void *arg) {
     export_job_t *job = (export_job_t*)arg;
     char err[256] = {0};
+    gce_log(GCE_LOG_INFO, "ui", "export job begin %dx%d -> %s", job->out_w, job->out_h, job->out_path);
+    if (job->preview) { gce_preview_set_export_paused(job->preview, true); struct timespec ts={0,300000000}; nanosleep(&ts,NULL); }
     int r = gce_export_mp4(&job->proj, &job->tl, job->out_w, job->out_h, job->master_volume, job->master_muted, job->out_path, err, sizeof(err), export_progress_cb, job->app);
+    if (job->preview) gce_preview_set_export_paused(job->preview, false);
+    gce_log(r==0?GCE_LOG_INFO:GCE_LOG_ERROR, "ui", "export job %s: %s", r==0?"ok":"failed", r==0?job->out_path:(err[0]?err:"unknown"));
     pthread_mutex_lock(&job->app->export_lock);
     job->app->export_running = false;
     job->app->export_done = true;
@@ -2172,7 +2809,7 @@ static bool start_export_job(gce_ui_app_t *app, const char *path, int out_w, int
 
     export_job_t *job = (export_job_t*)calloc(1, sizeof(*job));
     if (!job) return false;
-    job->app = app; job->out_w = out_w; job->out_h = out_h;
+    job->app = app; job->preview = app->preview; job->out_w = out_w; job->out_h = out_h;
     job->master_volume = app->master_volume; job->master_muted = app->master_muted;
     snprintf(job->out_path, sizeof(job->out_path), "%s", path);
     job->proj = app->project; /* struct copy */
@@ -2260,6 +2897,7 @@ int gce_ui_window_run(gce_ui_app_t *app) {
         gce_log(GCE_LOG_ERROR, "ui", "X11 display acilamadi");
         return 1;
     }
+    XSetErrorHandler(gce_x_error_handler);
 
     int screen = DefaultScreen(display);
     Window root = RootWindow(display, screen);
@@ -2297,6 +2935,7 @@ int gce_ui_window_run(gce_ui_app_t *app) {
 
     gce_preview_t preview;
     gce_preview_init(&preview, display, screen);
+    app->preview = &preview;
 
     bool dragging_playhead = false;
     bool panning_timeline = false;
@@ -2316,7 +2955,7 @@ int gce_ui_window_run(gce_ui_app_t *app) {
     int drag_tl_count = 0;
     bool drag_tl_trim = false;
     int64_t drag_tl_trim_orig_dur[64];
-    int vol_hold = 0; /* 0 none, 1 master-,2 master+,3 ins-,4 ins+ */
+    int vol_hold = 0; /* 0 none, 1 master-,2 master+,3 vol-,4 vol+,5 fadein-,6 fadein+,7 fadeout-,8 fadeout+,9 op-,10 op+,11 spd-,12 spd+,13 zoom-,14 zoom+,15 sx-,16 sx+,17 sy-,18 sy+,19 cl-,20 cl+,21 cr-,22 cr+,23 ct-,24 ct+,25 cb-,26 cb+ */
     int64_t vol_hold_next = 0;
     /* browser double-click */
     Time browser_last_click_time = 0;
@@ -2325,12 +2964,88 @@ int gce_ui_window_run(gce_ui_app_t *app) {
     int xfd = ConnectionNumber(display);
     bool dirty = true;
     int64_t last_ui_render = 0;
+    int64_t last_prune = 0;
+    int last_export_pct = -1;
 
     while (app && app->running) {
-        gce_ui_timeline_set_bounds(&app->timeline, layout.timeline_tracks.x, layout.timeline_tracks.y, layout.timeline_tracks.w, layout.timeline_tracks.h);
         int64_t now = now_ms();
         int64_t dt = now - last_tick;
         last_tick = now;
+        if (now - last_prune > 3000) {
+            last_prune = now;
+            project_prune_missing_assets(app);
+        }
+        if (vol_hold != 0 && now >= vol_hold_next) {
+            if (vol_hold == 1) { app->master_volume -= 0.01f; if (app->master_volume < 0.0f) app->master_volume = 0.0f; snprintf(app->status_msg, sizeof(app->status_msg), "Master volume: %.0f%%", app->master_volume * 100.0f); }
+            else if (vol_hold == 2) { app->master_volume += 0.01f; if (app->master_volume > 2.0f) app->master_volume = 2.0f; snprintf(app->status_msg, sizeof(app->status_msg), "Master volume: %.0f%%", app->master_volume * 100.0f); }
+            else if (vol_hold == 3 || vol_hold == 4) {
+                gce_tl_clip_t *v=NULL,*a=NULL; inspector_get_targets(app,&v,&a);
+                if (a) {
+                    float delta = (vol_hold == 3) ? -0.01f : 0.01f;
+                    a->volume += delta; if (a->volume < 0.0f) a->volume = 0.0f; if (a->volume > 2.0f) a->volume = 2.0f;
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Volume: %.0f%%", a->volume * 100.0f);
+                }
+            } else if (vol_hold >= 5 && vol_hold <= 8) {
+                gce_tl_clip_t *v=NULL,*a=NULL; inspector_get_targets(app,&v,&a);
+                if (v || a) {
+                    int delta = (vol_hold == 5 || vol_hold == 7) ? -100 : 100;
+                    gce_tl_clip_t *primary = gce_ui_timeline_find_clip(&app->timeline, app->timeline.selected_clip_id);
+                    gce_tl_clip_t *t = (primary && primary->kind == GCE_TL_CLIP_AUDIO) ? a : (v ? v : a);
+                    if (t) {
+                        int64_t *fv = (vol_hold == 5 || vol_hold == 6) ? &t->fade_in_ms : &t->fade_out_ms;
+                        *fv += delta; if (*fv < 0) *fv = 0; if (*fv > 10000) *fv = 10000;
+                        snprintf(app->status_msg, sizeof(app->status_msg), "%s: %.1fs",
+                                 (vol_hold == 5 || vol_hold == 6) ? "Fade In" : "Fade Out", (double)*fv / 1000.0);
+                    }
+                }
+            } else if (vol_hold == 9 || vol_hold == 10) {
+                gce_tl_clip_t *v=NULL,*a=NULL; inspector_get_targets(app,&v,&a);
+                if (v) {
+                    float delta = (vol_hold == 9) ? -0.05f : 0.05f;
+                    v->opacity += delta; if (v->opacity < 0.0f) v->opacity = 0.0f; if (v->opacity > 1.0f) v->opacity = 1.0f;
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Opacity: %.0f%%", v->opacity * 100.0f);
+                }
+            } else if (vol_hold == 11 || vol_hold == 12) {
+                gce_tl_clip_t *v=NULL,*a=NULL; inspector_get_targets(app,&v,&a);
+                if (v) {
+                    float delta = (vol_hold == 11) ? -0.25f : 0.25f;
+                    float old_speed = v->speed > 0.0f ? v->speed : 1.0f;
+                    float new_speed = old_speed + delta; if (new_speed < 0.25f) new_speed = 0.25f; if (new_speed > 4.0f) new_speed = 4.0f;
+                    if (new_speed != old_speed) {
+                        int ids[8]; int n=0; ids[n++]=v->id;
+                        if (v->link_group_id > 0) for (int i=0;i<app->timeline.clip_count && n<8;++i){ gce_tl_clip_t *cc=&app->timeline.clips[i]; if(cc->link_group_id==v->link_group_id && cc->id!=v->id) ids[n++]=cc->id; }
+                        for(int k=0;k<n;++k){ gce_tl_clip_t *cc=gce_ui_timeline_find_clip(&app->timeline,ids[k]); if(!cc) continue; float cc_old=cc->speed>0?cc->speed:1.0f; int64_t src_dur=(int64_t)((double)cc->duration_ms*(double)cc_old); int64_t nd=(int64_t)((double)src_dur/(double)new_speed); if(nd<100) nd=100; cc->duration_ms=nd; cc->speed=new_speed;
+                        }
+                        snprintf(app->status_msg, sizeof(app->status_msg), "Speed: %.2fx", new_speed);
+                    }
+                }
+            } else if (vol_hold >= 13 && vol_hold <= 18) {
+                gce_tl_clip_t *v=NULL,*a=NULL; inspector_get_targets(app,&v,&a);
+                if (v) {
+                    float delta = (vol_hold==13||vol_hold==15||vol_hold==17) ? -0.05f : 0.05f;
+                    if (vol_hold==13||vol_hold==14) { float z=v->zoom>0.0f?v->zoom:1.0f; z+=delta; if(z<0.1f)z=0.1f; if(z>10.0f)z=10.0f; v->zoom=z; snprintf(app->status_msg,sizeof(app->status_msg),"Zoom: %.0f%%",v->zoom*100.0f); }
+                    else if (vol_hold==15||vol_hold==16) { float sx=v->scale_x>0.0f?v->scale_x:1.0f; sx+=delta; if(sx<0.1f)sx=0.1f; if(sx>10.0f)sx=10.0f; v->scale_x=sx; snprintf(app->status_msg,sizeof(app->status_msg),"Scale X: %.2f",v->scale_x); }
+                    else { float sy=v->scale_y>0.0f?v->scale_y:1.0f; sy+=delta; if(sy<0.1f)sy=0.1f; if(sy>10.0f)sy=10.0f; v->scale_y=sy; snprintf(app->status_msg,sizeof(app->status_msg),"Scale Y: %.2f",v->scale_y); }
+                }
+            } else if (vol_hold >= 19 && vol_hold <= 26) {
+                gce_tl_clip_t *v=NULL,*a=NULL; inspector_get_targets(app,&v,&a);
+                if (v) {
+                    float delta = (vol_hold%2==1) ? -0.01f : 0.01f;
+                    float *fp=NULL; const char *nm="";
+                    if (vol_hold==19||vol_hold==20){fp=&v->crop_l;nm="Crop L";}
+                    else if (vol_hold==21||vol_hold==22){fp=&v->crop_r;nm="Crop R";}
+                    else if (vol_hold==23||vol_hold==24){fp=&v->crop_t;nm="Crop T";}
+                    else {fp=&v->crop_b;nm="Crop B";}
+                    if (fp) {
+                        *fp += delta; if (*fp < 0.0f) *fp = 0.0f; if (*fp > 0.99f) *fp = 0.99f;
+                        if (v->crop_l + v->crop_r > 0.99f) { if (fp==&v->crop_l) v->crop_l = 0.99f - v->crop_r; else if (fp==&v->crop_r) v->crop_r = 0.99f - v->crop_l; }
+                        if (v->crop_t + v->crop_b > 0.99f) { if (fp==&v->crop_t) v->crop_t = 0.99f - v->crop_b; else if (fp==&v->crop_b) v->crop_b = 0.99f - v->crop_t; }
+                        snprintf(app->status_msg,sizeof(app->status_msg),"%s: %.0f%%", nm, *fp*100.0f);
+                    }
+                }
+            }
+            vol_hold_next = now + 60;
+        }
         if (vol_hold != 0 && now >= vol_hold_next) {
             if (vol_hold == 1) { app->master_volume -= 0.01f; if (app->master_volume < 0.0f) app->master_volume = 0.0f; snprintf(app->status_msg, sizeof(app->status_msg), "Master volume: %.0f%%", app->master_volume * 100.0f); }
             else if (vol_hold == 2) { app->master_volume += 0.01f; if (app->master_volume > 2.0f) app->master_volume = 2.0f; snprintf(app->status_msg, sizeof(app->status_msg), "Master volume: %.0f%%", app->master_volume * 100.0f); }
@@ -2342,6 +3057,49 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                     if (a->volume < 0.0f) a->volume = 0.0f;
                     if (a->volume > 2.0f) a->volume = 2.0f;
                     snprintf(app->status_msg, sizeof(app->status_msg), "Volume: %.0f%%", a->volume * 100.0f);
+                }
+            } else if (vol_hold >= 5 && vol_hold <= 8) {
+                gce_tl_clip_t *v=NULL,*a=NULL; inspector_get_targets(app,&v,&a);
+                if (v || a) {
+                    int delta = (vol_hold == 5 || vol_hold == 7) ? -100 : 100;
+                    gce_tl_clip_t *primary = gce_ui_timeline_find_clip(&app->timeline, app->timeline.selected_clip_id);
+                    gce_tl_clip_t *t = (primary && primary->kind == GCE_TL_CLIP_AUDIO) ? a : (v ? v : a);
+                    if (t) {
+                        int64_t *fv = (vol_hold == 5 || vol_hold == 6) ? &t->fade_in_ms : &t->fade_out_ms;
+                        *fv += delta; if (*fv < 0) *fv = 0; if (*fv > 10000) *fv = 10000;
+                        snprintf(app->status_msg, sizeof(app->status_msg), "%s: %.1fs",
+                                 (vol_hold == 5 || vol_hold == 6) ? "Fade In" : "Fade Out", (double)*fv / 1000.0);
+                    }
+                }
+            } else if (vol_hold == 9 || vol_hold == 10) {
+                gce_tl_clip_t *v=NULL,*a=NULL; inspector_get_targets(app,&v,&a);
+                if (v) {
+                    float delta = (vol_hold == 9) ? -0.05f : 0.05f;
+                    v->opacity += delta;
+                    if (v->opacity < 0.0f) v->opacity = 0.0f;
+                    if (v->opacity > 1.0f) v->opacity = 1.0f;
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Opacity: %.0f%%", v->opacity * 100.0f);
+                }
+            } else if (vol_hold == 11 || vol_hold == 12) {
+                gce_tl_clip_t *v=NULL,*a=NULL; inspector_get_targets(app,&v,&a);
+                if (v) {
+                    float delta = (vol_hold == 11) ? -0.25f : 0.25f;
+                    float old_speed = v->speed > 0.0f ? v->speed : 1.0f;
+                    float new_speed = old_speed + delta;
+                    if (new_speed < 0.25f) new_speed = 0.25f;
+                    if (new_speed > 4.0f) new_speed = 4.0f;
+                    if (new_speed != old_speed) {
+                        int ids[8]; int n=0; ids[n++]=v->id;
+                        if (v->link_group_id > 0) for (int i=0;i<app->timeline.clip_count && n<8;++i){gce_tl_clip_t *cc=&app->timeline.clips[i]; if(cc->link_group_id==v->link_group_id && cc->id!=v->id) ids[n++]=cc->id;}
+                        for (int k=0;k<n;++k){ gce_tl_clip_t *cc=gce_ui_timeline_find_clip(&app->timeline, ids[k]); if(!cc) continue;
+                            float cc_old = cc->speed > 0.0f ? cc->speed : 1.0f;
+                            int64_t src_dur=(int64_t)((double)cc->duration_ms*(double)cc_old);
+                            int64_t nd=(int64_t)((double)src_dur/(double)new_speed); if(nd<100) nd=100;
+                            cc->duration_ms=nd; cc->speed=new_speed;
+                            gce_project_debug_log(&app->project, "SPEED hold clip=%d %.2fx->%.2fx src_dur=%lld new_dur=%lld", cc->id, cc_old, new_speed, (long long)src_dur, (long long)nd);
+                        }
+                        snprintf(app->status_msg, sizeof(app->status_msg), "Speed: %.2fx", new_speed);
+                    }
                 }
             }
             vol_hold_next = now + 60;
@@ -2367,20 +3125,6 @@ int gce_ui_window_run(gce_ui_app_t *app) {
             }
             dirty = true;
         }
-        /* keep playhead visible during playback, smooth follow */
-        if (app->playing) {
-            int64_t vsp = app->timeline.view_span_ms;
-            if (vsp < 100) vsp = 100;
-            int64_t follow = app->timeline.view_start_ms + vsp * 60 / 100;
-            if (app->current_time_ms > follow || app->current_time_ms < app->timeline.view_start_ms) {
-                int64_t nvs = app->current_time_ms - vsp * 60 / 100;
-                int64_t max_vs = app->timeline.duration_ms - vsp / 2;
-                if (max_vs < 0) max_vs = 0;
-                if (nvs < 0) nvs = 0;
-                if (nvs > max_vs) nvs = max_vs;
-                app->timeline.view_start_ms = nvs;
-            }
-        }
         gce_preview_audio_update(&preview, app->playing, app->current_time_ms, &app->project, &app->timeline);
         gce_preview_set_master(&preview, app->master_volume, app->master_muted);
 
@@ -2395,10 +3139,16 @@ int gce_ui_window_run(gce_ui_app_t *app) {
             if (done) {
                 if (ok) snprintf(app->status_msg, sizeof(app->status_msg), "Exported MP4: %.200s", epath);
                 else snprintf(app->status_msg, sizeof(app->status_msg), "Export failed: %.180s", eerr[0]?eerr:"unknown error");
+                last_export_pct = -1;
                 dirty = true;
             } else if (running) {
-                snprintf(app->status_msg, sizeof(app->status_msg), "Exporting MP4... %d%%", pct);
-                dirty = true;
+                if (pct != last_export_pct) {
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Exporting MP4... %d%%", pct);
+                    last_export_pct = pct;
+                    dirty = true;
+                }
+            } else if (last_export_pct != -1) {
+                last_export_pct = -1;
             }
         }
 
@@ -2486,7 +3236,6 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                     } else if (key == XK_Escape) {
                         if (app->ctx_menu_type != GCE_CTX_NONE) app->ctx_menu_type = GCE_CTX_NONE;
                         else if (app->settings_open) app->settings_open = false;
-                        else app->running = false;
                     } else if (key == XK_space) app->playing = !app->playing;
                     else if (key == XK_Left) { app->current_time_ms -= 1000; if (app->current_time_ms < 0) app->current_time_ms = 0; }
                     else if (key == XK_Right) { app->current_time_ms += 1000; if (app->current_time_ms > app->timeline.duration_ms) app->current_time_ms = app->timeline.duration_ms; int64_t vs=app->timeline.view_start_ms, vsp=app->timeline.view_span_ms; if(vsp<100)vsp=100; if(app->current_time_ms < vs || app->current_time_ms > vs+vsp*95/100){ app->timeline.view_start_ms=app->current_time_ms-vsp/5; if(app->timeline.view_start_ms<0) app->timeline.view_start_ms=0; } }
@@ -2549,7 +3298,7 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                                     (asset->type == GCE_ASSET_IMAGE || asset->type == GCE_ASSET_UNKNOWN)) {
                                     ov_a = true;
                                 }
-                                int64_t clip_dur = (asset->duration_ms > 0) ? asset->duration_ms : 5000;
+                                int64_t clip_dur = (asset->duration_ms > 0) ? asset->duration_ms : 60000;
                                 if (ov_v || ov_a) {
                                     gce_ui_timeline_overwrite_range(&app->timeline, layer_idx, ov_v, ov_a,
                                                                     app->current_time_ms, app->current_time_ms + clip_dur, -1, 0, NULL, 0);
@@ -2566,9 +3315,25 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                     }
                     dirty = true;
                 }
-            } else if (ev.type == ButtonPress && ev.xbutton.button == Button1) {
+            } else if (ev.type == ButtonPress && ev.xbutton.button == Button1 && !(ev.xbutton.state & Mod1Mask)) {
                 int mx = ev.xbutton.x, my = ev.xbutton.y;
-                if (app->ctx_menu_type != GCE_CTX_NONE) {
+                if (app->fade_color_picker != 0) {
+                    gce_rect_t pr = fade_color_popup_rect(&layout.essential_sound);
+                    if (gce_rect_contains(&pr, mx, my)) {
+                        int idx = (my - (pr.y + 4)) / 22;
+                        if (idx >= 0 && idx < K_FADE_COLOR_N) {
+                            undo_push(app);
+                            gce_tl_clip_t *v2=NULL,*a2=NULL; inspector_get_targets(app,&v2,&a2);
+                            gce_tl_clip_t *primary = gce_ui_timeline_find_clip(&app->timeline, app->timeline.selected_clip_id);
+                            gce_tl_clip_t *t = (primary && primary->kind == GCE_TL_CLIP_AUDIO) ? a2 : (v2 ? v2 : a2);
+                            uint32_t col = k_fade_colors[idx].color;
+                            if (t) { if (app->fade_color_picker == 1) t->fade_in_color = col; else t->fade_out_color = col; }
+                            snprintf(app->status_msg, sizeof(app->status_msg), "%s: %s", app->fade_color_picker==1?"Fade In":"Fade Out", k_fade_colors[idx].name);
+                        }
+                    }
+                    app->fade_color_picker = 0;
+                    dirty = true;
+                } else if (app->ctx_menu_type != GCE_CTX_NONE) {
                     int mi = ctx_menu_item_at(app, mx, my);
                     if (mi >= 0) {
                         ctx_menu_execute(app, mi);
@@ -2611,9 +3376,19 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                                     browser_load_dir(app, path);
                                     browser_last_click_idx = -1;
                                 } else if (is_import) {
+                                    bool shift = (ev.xbutton.state & ShiftMask) != 0;
                                     if (ctrl) {
                                         e->selected = !e->selected;
                                         app->browser_selected = idx;
+                                        browser_last_click_idx = -1;
+                                    } else if (shift && app->browser_selected >= 0 && app->browser_selected < app->browser_count) {
+                                        int lo = app->browser_selected < idx ? app->browser_selected : idx;
+                                        int hi = app->browser_selected > idx ? app->browser_selected : idx;
+                                        browser_clear_selection(app);
+                                        for (int si = lo; si <= hi; ++si) {
+                                            if (si >= 0 && si < app->browser_count && !app->browser_entries[si].is_dir && strcmp(app->browser_entries[si].name, "..") != 0)
+                                                app->browser_entries[si].selected = true;
+                                        }
                                         browser_last_click_idx = -1;
                                     } else {
                                         bool dbl = (idx == browser_last_click_idx &&
@@ -2665,14 +3440,18 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                 } else {
                     drag_asset_id = -1;
                     drag_asset_active = false;
-                    int theme_item = settings_item_at(&layout, app, mx, my);
                     int canvas_item = settings_canvas_item_at(&layout, app, mx, my);
                     int res_item = settings_res_item_at(&layout, app, mx, my);
-                    if (gce_rect_contains(&layout.settings_btn, mx, my)) {
+                    if (app->chroma_pick_mode && gce_rect_contains(&layout.program, mx, my)) {
+                        uint32_t picked = 0;
+                        if (gce_preview_pick_color(&preview, mx, my, &picked)) {
+                            gce_tl_clip_t *ev=NULL,*ea=NULL; inspector_get_targets(app,&ev,&ea);
+                            if (ev) { undo_push(app); ev->chroma_color = picked; ev->chroma_enabled = true; snprintf(app->status_msg,sizeof(app->status_msg),"Chroma color: #%06X", (unsigned)picked); }
+                        } else {
+                            snprintf(app->status_msg,sizeof(app->status_msg),"Chroma pick: click on video");
+                        }
+                    } else if (gce_rect_contains(&layout.settings_btn, mx, my)) {
                         app->settings_open = !app->settings_open;
-                    } else if (theme_item >= 0) {
-                        app->theme_index = theme_item;
-                        app->settings_open = false;
                     } else if (canvas_item >= 0) {
                         app->canvas_ratio = (gce_canvas_ratio_t)canvas_item;
                         app->canvas_res_index = 0;
@@ -2726,9 +3505,33 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                     } else if (app->right_tab == GCE_RIGHT_TAB_INSPECTOR && inspector_handle_click(app, &layout, mx, my)) {
                         /* handled by inspector control */
                         gce_tl_clip_t *v=NULL,*a=NULL; inspector_get_targets(app,&v,&a);
-                        gce_ins_action_t act = inspector_action_at(&layout.essential_sound, v!=NULL, a!=NULL, mx, my);
+                        gce_ins_action_t act = inspector_action_at(&layout.essential_sound, v!=NULL, a!=NULL, mx, my, app->inspector_scroll_y);
                         if (act == GCE_INS_ACT_VOL_DEC) { vol_hold = 3; vol_hold_next = now_ms() + 350; }
                         else if (act == GCE_INS_ACT_VOL_INC) { vol_hold = 4; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_FADE_IN_DEC) { vol_hold = 5; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_FADE_IN_INC) { vol_hold = 6; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_FADE_OUT_DEC) { vol_hold = 7; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_FADE_OUT_INC) { vol_hold = 8; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_OPACITY_DEC) { vol_hold = 9; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_OPACITY_INC) { vol_hold = 10; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_SPEED_DEC) { vol_hold = 11; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_SPEED_INC) { vol_hold = 12; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_ZOOM_DEC) { vol_hold = 13; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_ZOOM_INC) { vol_hold = 14; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_SCALE_X_DEC) { vol_hold = 15; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_SCALE_X_INC) { vol_hold = 16; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_SCALE_Y_DEC) { vol_hold = 17; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_SCALE_Y_INC) { vol_hold = 18; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_CROP_L_DEC) { vol_hold = 19; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_CROP_L_INC) { vol_hold = 20; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_CROP_R_DEC) { vol_hold = 21; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_CROP_R_INC) { vol_hold = 22; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_CROP_T_DEC) { vol_hold = 23; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_CROP_T_INC) { vol_hold = 24; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_CROP_B_DEC) { vol_hold = 25; vol_hold_next = now_ms() + 350; }
+                        else if (act == GCE_INS_ACT_CROP_B_INC) { vol_hold = 26; vol_hold_next = now_ms() + 350; }
+                    } else if (app->right_tab == GCE_RIGHT_TAB_EFFECT && effect_handle_click(app, &layout, mx, my)) {
+                        /* handled */
                     } else if (gce_rect_contains(&layout.audio_meters, mx, my)) {
                         const gce_rect_t *r = &layout.audio_meters;
                         gce_rect_t btn_m = {r->x + 8, r->y + 46, 36, 20};
@@ -2750,7 +3553,7 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                         app->playing = !app->playing;
                     } else if (gce_rect_contains(&layout.stop_btn, mx, my)) {
                         app->playing = false; app->current_time_ms = 0;
-                    } else if (project_click(display, back, gc, &layout, app, NULL, mx, my)) {
+                    } else if (project_click(display, back, gc, &layout, app, NULL, mx, my, (ev.xbutton.state & ControlMask)!=0, (ev.xbutton.state & ShiftMask)!=0)) {
                         if (app->selected_asset_id >= 0) {
                             drag_asset_id = app->selected_asset_id;
                             drag_asset_active = false;
@@ -2899,7 +3702,7 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                     }
                 }
                 dirty = true;
-            } else if (ev.type == ButtonPress && ev.xbutton.button == Button2) {
+            } else if (ev.type == ButtonPress && ev.xbutton.button == Button2 && !(ev.xbutton.state & Mod1Mask)) {
                 int mx = ev.xbutton.x, my = ev.xbutton.y;
                 if (app->ctx_menu_type != GCE_CTX_NONE) { app->ctx_menu_type = GCE_CTX_NONE; dirty = true; }
                 if (!app->prompt_open && (gce_ui_timeline_hit_test(&app->timeline, mx, my) || gce_rect_contains(&layout.timeline_tracks, mx, my))) {
@@ -2907,7 +3710,7 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                     pan_last_mx = mx; pan_last_my = my;
                 }
                 dirty = true;
-            } else if (ev.type == ButtonPress && ev.xbutton.button == Button3) {
+            } else if (ev.type == ButtonPress && ev.xbutton.button == Button3 && !(ev.xbutton.state & Mod1Mask)) {
                 int mx = ev.xbutton.x, my = ev.xbutton.y;
                 if (app->prompt_open) {
                     app->ctx_menu_type = GCE_CTX_NONE;
@@ -2962,7 +3765,7 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                     } else if (gce_rect_contains(&layout.project, mx, my)) {
                         /* select row under cursor if asset */
                         int old_sel = app->selected_asset_id;
-                        bool hit = project_click(display, back, gc, &layout, app, NULL, mx, my);
+                        bool hit = project_click(display, back, gc, &layout, app, NULL, mx, my, (ev.xbutton.state & ControlMask)!=0, (ev.xbutton.state & ShiftMask)!=0);
                         (void)hit;
                         if (app->selected_asset_id >= 0) {
                             app->ctx_menu_type = GCE_CTX_PROJECT_ASSET;
@@ -3011,6 +3814,14 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                     app->project_scroll += dir * step;
                     if (app->project_scroll < 0) app->project_scroll = 0;
                     if (app->project_scroll > max_start) app->project_scroll = max_start;
+                } else if (!app->prompt_open && gce_rect_contains(&layout.essential_sound, mx, my)) {
+                    int content_h = layout.essential_sound.h - 78;
+                    if (content_h < 20) content_h = 20;
+                    int max_scroll = app->inspector_content_h - content_h;
+                    if (max_scroll < 0) max_scroll = 0;
+                    app->inspector_scroll_y += dir * 24;
+                    if (app->inspector_scroll_y < 0) app->inspector_scroll_y = 0;
+                    if (app->inspector_scroll_y > max_scroll) app->inspector_scroll_y = max_scroll;
                 } else if (!app->prompt_open && (gce_ui_timeline_hit_test(&app->timeline, mx, my) || gce_rect_contains(&layout.timeline_tracks, mx, my))) {
                     if (ctrl) {
                         float factor = (ev.xbutton.button == Button4) ? 1.15f : (1.0f / 1.15f);
@@ -3056,7 +3867,7 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                             (asset->type == GCE_ASSET_IMAGE || asset->type == GCE_ASSET_UNKNOWN)) {
                             ov_a = true;
                         }
-                        int64_t clip_dur = (asset->duration_ms > 0) ? asset->duration_ms : 5000;
+                        int64_t clip_dur = (asset->duration_ms > 0) ? asset->duration_ms : 60000;
                         drop_ms = snap_timeline_ms(app, li, drop_ms, clip_dur, NULL, 0);
                         undo_push(app);
                         if (ov_v || ov_a) {
@@ -3239,10 +4050,24 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                                 for (int ai = 0; ai < GCE_MAX_ASSETS; ++ai) {
                                     if (app->project.assets[ai].used && app->project.assets[ai].id == c->asset_id) { as = &app->project.assets[ai]; break; }
                                 }
-                                if (as && as->duration_ms > 0 && as->type != GCE_ASSET_IMAGE) {
-                                    int64_t max_d = as->duration_ms - c->source_in_ms;
-                                    if (max_d < 100) max_d = 100;
-                                    if (nd > max_d) nd = max_d;
+                                (void)as; /* don't clamp to probed duration; it can be wrong */
+                                /* prevent extending into the next clip on the same layer */
+                                if (nd > drag_tl_trim_orig_dur[i]) {
+                                    int64_t limit_end = INT64_MAX;
+                                    for (int j = 0; j < app->timeline.clip_count; ++j) {
+                                        const gce_tl_clip_t *oc = &app->timeline.clips[j];
+                                        if (oc->id == c->id || oc->layer_index != c->layer_index) continue;
+                                        bool in_trim = false;
+                                        for (int k = 0; k < drag_tl_count; ++k) if (drag_tl_ids[k] == oc->id) { in_trim = true; break; }
+                                        if (in_trim) continue;
+                                        if (oc->start_ms >= c->start_ms + drag_tl_trim_orig_dur[i] && oc->start_ms < limit_end)
+                                            limit_end = oc->start_ms;
+                                    }
+                                    if (limit_end != INT64_MAX) {
+                                        int64_t max_nd = limit_end - c->start_ms;
+                                        if (max_nd < 100) max_nd = 100;
+                                        if (nd > max_nd) nd = max_nd;
+                                    }
                                 }
                                 c->duration_ms = nd;
                                 int64_t end_ms = c->start_ms + c->duration_ms;
@@ -3329,7 +4154,7 @@ int gce_ui_window_run(gce_ui_app_t *app) {
         }
         if (!dirty && back) {
             int64_t nnow = now_ms();
-            if (last_ui_render == 0 || nnow - last_ui_render >= 500) dirty = true;
+            if (last_ui_render == 0 || nnow - last_ui_render >= 1000) dirty = true;
         }
 
         fd_set fds; FD_ZERO(&fds); FD_SET(xfd, &fds);
@@ -3342,11 +4167,13 @@ int gce_ui_window_run(gce_ui_app_t *app) {
         select(xfd + 1, &fds, NULL, NULL, &tv);
     }
 
+    app->preview = NULL;
     gce_preview_shutdown(&preview);
     if (back) XFreePixmap(display, back);
     XFreeCursor(display, cur_default);
     XFreeCursor(display, cur_resize_h);
     XFreeGC(display, gc);
+    ui_font_shutdown(display);
     XDestroyWindow(display, win);
     XCloseDisplay(display);
     return 0;

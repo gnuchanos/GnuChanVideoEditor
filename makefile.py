@@ -17,6 +17,7 @@ Notes:
 import argparse
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -26,7 +27,7 @@ BUILD_DIR = ROOT / "build"
 SRC = ROOT / "src"
 
 CC = os.environ.get("CC", "cc")
-CFLAGS = os.environ.get("CFLAGS", "-std=c11 -Wall -Wextra -Wpedantic -g -Isrc").split()
+CFLAGS = os.environ.get("CFLAGS", "-std=c11 -Wall -Wextra -Wpedantic -g -rdynamic -Isrc").split()
 LDFLAGS_UI = os.environ.get("LDFLAGS_UI", "-lX11 -lavformat -lavcodec -lavutil -lswscale -lswresample -lpulse-simple -lpulse -lpthread -lm").split()
 LDFLAGS_BACKEND = os.environ.get("LDFLAGS_BACKEND", "").split()
 
@@ -44,6 +45,7 @@ TARGETS = {
             SRC / "ui" / "ui_export.c",
             SRC / "ipc" / "transport.c",
             SRC / "common" / "log.c",
+            SRC / "gnuchan_lang.c",
         ],
         "ldflags": LDFLAGS_UI,
     },
@@ -63,7 +65,10 @@ TARGETS = {
 
 def run(cmd):
     print("+", " ".join(shlex.quote(str(c)) for c in cmd))
-    subprocess.check_call(cmd)
+    # Always compile from the repo root: CFLAGS carries a relative -Isrc,
+    # which would otherwise resolve against the caller's working directory
+    # and fail to find headers like "ui/ui_preview.h".
+    subprocess.check_call(cmd, cwd=ROOT)
 
 
 def build():
@@ -91,11 +96,40 @@ def clean():
     print("Clean finished.")
 
 
+def install_file(src, dst, mode):
+    dst = Path(dst)
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        os.chmod(dst, mode)
+        print(f"Installed {src} -> {dst}")
+    except PermissionError:
+        print(f"Permission denied for {dst}, trying with sudo...")
+        run(["sudo", "install", "-Dm" + format(mode, "o"), str(src), str(dst)])
+
+
 def install(prefix="/usr/local"):
-    # Placeholder install step; extend when targets/layout stabilize.
-    bin_dir = Path(prefix) / "bin"
-    print(f"[info] install placeholder: would install binaries from {BUILD_DIR} to {bin_dir}")
-    print("Install step not yet implemented.")
+    build()
+    prefix = Path(os.environ.get("PREFIX", prefix))
+    destdir = Path(os.environ.get("DESTDIR", "/"))
+    root = destdir / prefix.relative_to(prefix.anchor)
+
+    for name in TARGETS:
+        binary = BUILD_DIR / name
+        if not binary.exists():
+            print(f"[warn] missing built binary, skipping: {binary}")
+            continue
+        install_file(binary, root / "bin" / name, 0o755)
+
+    desktop = ROOT / "gnuchanvideoeditor.desktop"
+    if desktop.exists():
+        install_file(desktop, root / "share" / "applications" / desktop.name, 0o644)
+
+    version = ROOT / "version.txt"
+    if version.exists():
+        install_file(version, root / "share" / "gnuchanvideoeditor" / "version.txt", 0o644)
+
+    print("Install finished.")
 
 
 def main():

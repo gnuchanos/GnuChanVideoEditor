@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GnuChan Video Editor
+GenericName=Video Editor
+Comment=Edit video projects
+Exec=GnuChanVideoEditor %F
+Icon=video-x-generic
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+StartupNotify=true
+

@@ -63,6 +63,18 @@ typedef struct {
     float pos_x;
     float pos_y;
     float volume;
+    float opacity;
+    float speed;
+    float scale_x, scale_y, zoom;
+    float crop_l, crop_r, crop_t, crop_b;
+    bool chroma_enabled;
+    uint32_t chroma_color;
+    float chroma_similarity;
+    float chroma_blend;
+    int64_t fade_in_ms;
+    int64_t fade_out_ms;
+    uint32_t fade_in_color;
+    uint32_t fade_out_color;
     char label[64];
 } gce_clipboard_item_t;
 
@@ -78,6 +90,8 @@ typedef struct gce_ui_app_t {
     gce_canvas_ratio_t canvas_ratio;
     int canvas_res_index; /* resolution preset index for current canvas_ratio */
     gce_right_tab_t right_tab;
+    int inspector_scroll_y;
+    int inspector_content_h;
 
     gce_project_t project;
     int selected_bin_id;   /* -1 root */
@@ -89,6 +103,8 @@ typedef struct gce_ui_app_t {
     char prompt_label[128];
     char prompt_buf[GCE_MAX_PATH];
     int prompt_len;
+    int prompt_cursor;
+    int prompt_sel_anchor; /* -1 none */
 
     char browser_dir[GCE_MAX_PATH];
     gce_browser_entry_t browser_entries[GCE_MAX_BROWSER_ENTRIES];
@@ -113,6 +129,9 @@ typedef struct gce_ui_app_t {
     float master_volume; /* 0.0 .. 2.0 */
     bool master_muted;
 
+    int fade_color_picker; /* 0 none, 1 fade_in, 2 fade_out */
+    bool chroma_pick_mode;
+
     /* simple undo stack (timeline snapshots) */
     struct {
         gce_tl_layer_t *layers;
@@ -135,6 +154,7 @@ typedef struct gce_ui_app_t {
     char export_err[256];
     char export_path[GCE_MAX_PATH];
     pthread_mutex_t export_lock;
+    struct gce_preview_t *preview;
 
     gce_ui_timeline_t timeline;
 } gce_ui_app_t;

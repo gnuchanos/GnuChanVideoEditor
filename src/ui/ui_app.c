@@ -20,6 +20,8 @@ gce_status_t gce_ui_app_init(gce_ui_app_t *app) {
     app->canvas_ratio = GCE_CANVAS_16_9;
     app->canvas_res_index = 0;
     app->right_tab = GCE_RIGHT_TAB_INSPECTOR;
+    app->inspector_scroll_y = 0;
+    app->inspector_content_h = 0;
 
     gce_project_new(&app->project, "Untitled Project");
     app->selected_bin_id = -1;
@@ -31,11 +33,15 @@ gce_status_t gce_ui_app_init(gce_ui_app_t *app) {
     app->prompt_label[0] = '\0';
     app->prompt_buf[0] = '\0';
     app->prompt_len = 0;
+    app->prompt_cursor = 0;
+    app->prompt_sel_anchor = -1;
     app->browser_dir[0] = '\0';
     app->browser_count = 0;
     app->browser_selected = 0;
     app->browser_scroll = 0;
     app->browser_show_hidden = false;
+    app->fade_color_picker = 0;
+    app->chroma_pick_mode = false;
     snprintf(app->status_msg, sizeof(app->status_msg), "Ready. Right-click timeline for track options, drag assets to timeline.");
 
     app->ctx_menu_type = GCE_CTX_NONE;

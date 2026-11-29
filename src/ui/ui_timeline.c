@@ -171,6 +171,16 @@ static int tl_alloc_clip(gce_ui_timeline_t *tl) {
     int idx = tl->clip_count++;
     memset(&tl->clips[idx], 0, sizeof(tl->clips[idx]));
     tl->clips[idx].volume = 1.0f;
+    tl->clips[idx].opacity = 1.0f;
+    tl->clips[idx].speed = 1.0f;
+    tl->clips[idx].scale_x = 1.0f;
+    tl->clips[idx].scale_y = 1.0f;
+    tl->clips[idx].zoom = 1.0f;
+    tl->clips[idx].chroma_color = 0x00FF00u;
+    tl->clips[idx].chroma_similarity = 0.40f;
+    tl->clips[idx].chroma_blend = 0.10f;
+    tl->clips[idx].fade_in_color = 0x000000u;
+    tl->clips[idx].fade_out_color = 0x000000u;
     return idx;
 }
 
@@ -558,11 +568,20 @@ void gce_ui_timeline_draw(Display *dpy, Drawable d, GC gc, const gce_ui_timeline
     XSetClipRectangles(dpy, gc, 0, 0, &clip_rect, 1, Unsorted);
 
     int n = tl->layer_count;
+    int stack_y[64];
+    int stack_h[64];
     int *layer_y = NULL;
     int *layer_h_arr = NULL;
+    bool layer_heap = false;
     if (n > 0) {
-        layer_y = (int *)malloc((size_t)n * sizeof(int));
-        layer_h_arr = (int *)malloc((size_t)n * sizeof(int));
+        if (n <= 64) {
+            layer_y = stack_y;
+            layer_h_arr = stack_h;
+        } else {
+            layer_y = (int *)malloc((size_t)n * sizeof(int));
+            layer_h_arr = (int *)malloc((size_t)n * sizeof(int));
+            layer_heap = true;
+        }
         if (layer_y && layer_h_arr) {
             int yy = tracks_y - tl->scroll_y_px;
             for (int i = 0; i < n; ++i) {
@@ -571,8 +590,10 @@ void gce_ui_timeline_draw(Display *dpy, Drawable d, GC gc, const gce_ui_timeline
                 yy += layer_h_arr[i];
             }
         } else {
-            free(layer_y); layer_y = NULL;
-            free(layer_h_arr); layer_h_arr = NULL;
+            if (layer_heap) { free(layer_y); free(layer_h_arr); }
+            layer_y = NULL;
+            layer_h_arr = NULL;
+            layer_heap = false;
         }
     }
     for (int i = 0; i < n; ++i) {
@@ -798,8 +819,10 @@ void gce_ui_timeline_draw(Display *dpy, Drawable d, GC gc, const gce_ui_timeline
             }
         }
     }
-    free(layer_y);
-    free(layer_h_arr);
+    if (layer_heap) {
+        free(layer_y);
+        free(layer_h_arr);
+    }
 
     /* Playhead */
     XRectangle phclip = {(short)tl->x, (short)tl->y, (unsigned short)(tl->w > 0 ? tl->w : 1), (unsigned short)(tl->h > 0 ? tl->h : 1)};
@@ -892,7 +915,8 @@ int gce_ui_timeline_split_at(gce_ui_timeline_t *tl, int clip_id, int64_t split_m
         int64_t right_dur = c->duration_ms - left_dur;
         if (left_dur <= 0 || right_dur <= 0) continue;
         int64_t right_start = split_ms;
-        int64_t right_src = c->source_in_ms + left_dur;
+        float spd = c->speed > 0.0f ? c->speed : 1.0f;
+        int64_t right_src = c->source_in_ms + (int64_t)((double)left_dur * spd);
         /* save left properties before potential realloc */
         int left_asset_id = c->asset_id;
         int left_layer_index = c->layer_index;
@@ -902,6 +926,20 @@ int gce_ui_timeline_split_at(gce_ui_timeline_t *tl, int clip_id, int64_t split_m
         float left_pos_x = c->pos_x;
         float left_pos_y = c->pos_y;
         float left_volume = c->volume;
+        float left_opacity = c->opacity;
+        float left_speed = spd;
+        float left_scale_x = c->scale_x;
+        float left_scale_y = c->scale_y;
+        float left_zoom = c->zoom;
+        float left_crop_l = c->crop_l, left_crop_r = c->crop_r, left_crop_t = c->crop_t, left_crop_b = c->crop_b;
+        bool left_chroma_enabled = c->chroma_enabled;
+        uint32_t left_chroma_color = c->chroma_color;
+        float left_chroma_similarity = c->chroma_similarity;
+        float left_chroma_blend = c->chroma_blend;
+        int64_t left_fade_in = c->fade_in_ms;
+        int64_t left_fade_out = c->fade_out_ms;
+        uint32_t left_fade_in_color = c->fade_in_color;
+        uint32_t left_fade_out_color = c->fade_out_color;
         char left_label[64]; snprintf(left_label, sizeof(left_label), "%s", c->label);
 
         /* create right component as a separate piece */
@@ -926,6 +964,18 @@ int gce_ui_timeline_split_at(gce_ui_timeline_t *tl, int clip_id, int64_t split_m
         rc->pos_x = left_pos_x;
         rc->pos_y = left_pos_y;
         rc->volume = left_volume;
+        rc->opacity = left_opacity;
+        rc->speed = left_speed;
+        rc->scale_x = left_scale_x; rc->scale_y = left_scale_y; rc->zoom = left_zoom;
+        rc->crop_l = left_crop_l; rc->crop_r = left_crop_r; rc->crop_t = left_crop_t; rc->crop_b = left_crop_b;
+        rc->chroma_enabled = left_chroma_enabled;
+        rc->chroma_color = left_chroma_color;
+        rc->chroma_similarity = left_chroma_similarity;
+        rc->chroma_blend = left_chroma_blend;
+        rc->fade_in_ms = left_fade_in;
+        rc->fade_out_ms = left_fade_out;
+        rc->fade_in_color = left_fade_in_color;
+        rc->fade_out_color = left_fade_out_color;
         snprintf(rc->label, sizeof(rc->label), "%s", left_label);
         split_count++;
     }
@@ -1004,6 +1054,16 @@ void gce_ui_timeline_overwrite_range(gce_ui_timeline_t *tl, int layer_index, boo
                 float orig_pos_x = c->pos_x;
                 float orig_pos_y = c->pos_y;
                 float orig_volume = c->volume;
+                float orig_opacity = c->opacity;
+                float orig_speed = c->speed > 0.0f ? c->speed : 1.0f;
+                float orig_scale_x = c->scale_x, orig_scale_y = c->scale_y, orig_zoom = c->zoom;
+                float orig_crop_l = c->crop_l, orig_crop_r = c->crop_r, orig_crop_t = c->crop_t, orig_crop_b = c->crop_b;
+                bool orig_chroma_enabled = c->chroma_enabled;
+                uint32_t orig_chroma_color = c->chroma_color;
+                float orig_chroma_similarity = c->chroma_similarity;
+                float orig_chroma_blend = c->chroma_blend;
+                int64_t orig_fade_in = c->fade_in_ms, orig_fade_out = c->fade_out_ms;
+                uint32_t orig_fade_in_color = c->fade_in_color, orig_fade_out_color = c->fade_out_color;
                 char label[64];
                 snprintf(label, sizeof(label), "%s", c->label);
 
@@ -1047,6 +1107,16 @@ void gce_ui_timeline_overwrite_range(gce_ui_timeline_t *tl, int layer_index, boo
                         rc->pos_x = orig_pos_x;
                         rc->pos_y = orig_pos_y;
                         rc->volume = orig_volume;
+                        rc->opacity = orig_opacity;
+                        rc->speed = orig_speed;
+                        rc->scale_x = orig_scale_x; rc->scale_y = orig_scale_y; rc->zoom = orig_zoom;
+                        rc->crop_l = orig_crop_l; rc->crop_r = orig_crop_r; rc->crop_t = orig_crop_t; rc->crop_b = orig_crop_b;
+                        rc->chroma_enabled = orig_chroma_enabled;
+                        rc->chroma_color = orig_chroma_color;
+                        rc->chroma_similarity = orig_chroma_similarity;
+                        rc->chroma_blend = orig_chroma_blend;
+                        rc->fade_in_ms = orig_fade_in; rc->fade_out_ms = orig_fade_out;
+                        rc->fade_in_color = orig_fade_in_color; rc->fade_out_color = orig_fade_out_color;
                         snprintf(rc->label, sizeof(rc->label), "%s", label);
                     } else {
                         c = &tl->clips[i];

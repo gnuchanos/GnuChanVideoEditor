@@ -1,4 +1,7 @@
 #include "ui/ui_theme.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static const gce_theme_t THEMES[GCE_THEME_COUNT] = {
     {
@@ -163,7 +166,35 @@ static const gce_theme_t THEMES[GCE_THEME_COUNT] = {
     }
 };
 
+static int read_system_theme(gce_theme_t *out) {
+    typedef struct { const char *name; gce_theme_t t; } P;
+    static const P presets[] = {
+        {"Purple",{"Purple Focus","#1a0b2e","#241033","#32143f","#7b2cbf","#e0c3fc","#9d7bba","#c77dff","#a855f7","#241033","#7b2cbf","#a855f7","#c77dff","#e0c3fc"}},
+        {"Black", {"Black Focus","#101010","#202020","#2a2a2a","#666666","#f5f5f5","#b8b8b8","#c4c4c4","#a0a0a0","#202020","#666666","#888888","#aaaaaa","#c4c4c4"}},
+        {"White", {"White Focus","#ffffff","#e8e8e8","#d4d4d4","#666666","#171717","#5a5a5a","#414141","#666666","#e8e8e8","#888888","#666666","#444444","#222222"}},
+        {"Gray",  {"Gray Focus","#101010","#202020","#2a2a2a","#666666","#f5f5f5","#b8b8b8","#a0a0a0","#888888","#202020","#666666","#888888","#a0a0a0","#c4c4c4"}},
+        {"Blue",  {"Blue Focus","#161e27","#27323f","#303c4b","#5e82aa","#ebf0f5","#a4b4c6","#55a5ff","#7dbfff","#27323f","#2563eb","#55a5ff","#7dbfff","#a8d4ff"}},
+        {"Green", {"Green Focus","#17231a","#28382c","#314435","#61966f","#ebf2ed","#a5bdab","#5bd27a","#84e09a","#28382c","#16a34a","#5bd27a","#84e09a","#aeeebd"}},
+        {"Orange",{"Orange Focus","#271e16","#3f3127","#4b3b2f","#aa7e5d","#f5efeb","#c6b2a3","#ff9c52","#ffb47f","#3f3127","#ea580c","#ff9c52","#ffb47f","#ffcca8"}},
+        {"Yellow",{"Yellow Focus","#252214","#3b3623","#47412c","#a09053","#f4f2e9","#c1ba9f","#e7c43c","#efd36b","#3b3623","#ca8a04","#e7c43c","#efd36b","#f5e199"}},
+        {"Red",   {"Red Focus","#27181a","#3f292c","#4b3235","#aa666e","#f5eced","#c6a7ab","#ff6678","#ff8d9a","#3f292c","#dc2626","#ff6678","#ff8d9a","#ffb3bc"}},
+        {"Pink",  {"Pink Focus","#271a20","#3f2c35","#4b353f","#aa6e8a","#f5edf1","#c6abb7","#ff78b7","#ff99ca","#3f2c35","#db2777","#ff78b7","#ff99ca","#ffb9dc"}},
+    };
+    char sys[1024]; const char *xdg=getenv("XDG_CONFIG_HOME"), *home=getenv("HOME");
+    if(xdg&&*xdg) snprintf(sys,sizeof(sys),"%s/GnuChanSettings/system.conf",xdg);
+    else if(home&&*home) snprintf(sys,sizeof(sys),"%s/.config/GnuChanSettings/system.conf",home);
+    else return 0;
+    FILE *f=fopen(sys,"r"); if(!f) return 0; char line[512],name[64]="";
+    while(fgets(line,sizeof(line),f)){char *q=line; while(*q==' '||*q=='\t')q++; if(strncmp(q,"ThemeColor",10)!=0) continue; char *eq=strchr(q,'='); if(!eq) continue; char *v=eq+1; while(*v==' '||*v=='\t'||*v=='"'||*v=='\'')v++; size_t n=strcspn(v," \t\r\n\"'#;,"); if(n>0&&n<sizeof(name)){memcpy(name,v,n);name[n]='\0';} break;}
+    fclose(f);
+    if(!name[0]) return 0;
+    for(size_t i=0;i<sizeof(presets)/sizeof(presets[0]);i++){ if(strcmp(presets[i].name,name)==0){ *out=presets[i].t; return 1; } }
+    return 0;
+}
+
 const gce_theme_t *gce_theme_get(int index) {
+    static gce_theme_t sys_theme;
+    if (read_system_theme(&sys_theme)) return &sys_theme;
     if (index < 0) index = 0;
     if (index >= GCE_THEME_COUNT) index = GCE_THEME_COUNT - 1;
     return &THEMES[index];

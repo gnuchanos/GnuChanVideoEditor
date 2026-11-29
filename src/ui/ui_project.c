@@ -4,18 +4,79 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <execinfo.h>
+#include <fcntl.h>
 #include <libavformat/avformat.h>
+#include <malloc.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+
+static char g_gce_debug_path[1200] = "/tmp/gce_project.debug";
+
+static void gce_update_debug_path(const gce_project_t *proj) {
+    if (proj && proj->file_path[0]) snprintf(g_gce_debug_path, sizeof(g_gce_debug_path), "%s.debug", proj->file_path);
+    else if (proj && proj->name[0]) snprintf(g_gce_debug_path, sizeof(g_gce_debug_path), "%s.debug", proj->name);
+}
+
+static void gce_crash_signal_handler(int sig) {
+    const char msg1[] = "\n[CRASH] signal=";
+    const char msg2[] = " (heap corruption or fatal signal). Backtrace:\n";
+    char num[16]; int n = 0; unsigned int v = (sig < 0) ? (unsigned int)(-sig) : (unsigned int)sig;
+    if (v == 0) num[n++] = '0';
+    else { char tmp[16]; int m=0; while (v && m<15) { tmp[m++] = (char)('0' + (v%10)); v/=10; } for (int i=m-1;i>=0;--i) num[n++]=tmp[i]; }
+    void *bt[64];
+    int bt_n = backtrace(bt, 64);
+    int fd = open(g_gce_debug_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        (void)write(fd, msg1, sizeof(msg1)-1);
+        (void)write(fd, num, (size_t)n);
+        (void)write(fd, msg2, sizeof(msg2)-1);
+        backtrace_symbols_fd(bt, bt_n, fd);
+        (void)write(fd, "\n", 1);
+        close(fd);
+    }
+    (void)write(STDERR_FILENO, msg1, sizeof(msg1)-1);
+    (void)write(STDERR_FILENO, num, (size_t)n);
+    (void)write(STDERR_FILENO, msg2, sizeof(msg2)-1);
+    backtrace_symbols_fd(bt, bt_n, STDERR_FILENO);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+void gce_project_install_crash_handlers(void) {
+#ifdef M_CHECK_ACTION
+    mallopt(M_CHECK_ACTION, 3);
+#endif
+    signal(SIGABRT, gce_crash_signal_handler);
+    signal(SIGSEGV, gce_crash_signal_handler);
+    signal(SIGBUS, gce_crash_signal_handler);
+    signal(SIGFPE, gce_crash_signal_handler);
+}
 
 static void set_err(char *err, size_t errsz, const char *msg) {
     if (err && errsz) {
         snprintf(err, errsz, "%s", msg ? msg : "error");
     }
+}
+
+void gce_project_debug_log(const gce_project_t *proj, const char *fmt, ...) {
+    gce_update_debug_path(proj);
+    FILE *f = fopen(g_gce_debug_path, "a");
+    if (!f) return;
+    time_t now = time(NULL);
+    struct tm tm; localtime_r(&now, &tm);
+    char ts[32]; strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm);
+    fprintf(f, "[%s] ", ts);
+    va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+    fputc('\n', f);
+    fclose(f);
 }
 
 static void copy_str(char *dst, size_t dstsz, const char *src) {
@@ -210,7 +271,7 @@ gce_status_t gce_project_save(gce_project_t *proj, const gce_ui_timeline_t *tl,
     FILE *f = fopen(path, "w");
     if (!f) { set_err(err, errsz, "Proje dosyasi yazilamadi"); return GCE_ERR_IO; }
 
-    fprintf(f, "GCE_PROJECT 3\n");
+    fprintf(f, "GCE_PROJECT 6\n");
     fprintf(f, "NAME\t%s\n", proj->name);
     fprintf(f, "CANVAS\t%d\t%d\n", canvas_ratio, canvas_res_index);
     fprintf(f, "MASTER\t%.6f\t%d\n", master_volume, master_muted ? 1 : 0);
@@ -238,16 +299,22 @@ gce_status_t gce_project_save(gce_project_t *proj, const gce_ui_timeline_t *tl,
         }
         for (int i = 0; i < tl->clip_count; ++i) {
             const gce_tl_clip_t *c = &tl->clips[i];
-            fprintf(f, "CLIP\t%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%d\t%d\t%d\t%d\t%.6f\t%.6f\t%.6f\t%s\n",
+            fprintf(f, "CLIP\t%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%d\t%d\t%d\t%d\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%lld\t%lld\t%u\t%u\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%.6f\t%d\t%u\t%.6f\t%.6f\t%s\n",
                     c->id, c->asset_id, c->layer_index, (int)c->kind,
                     (long long)c->start_ms, (long long)c->duration_ms, (long long)c->source_in_ms,
                     c->link_group_id, c->selected ? 1 : 0, c->flip_h ? 1 : 0, c->flip_v ? 1 : 0,
-                    c->pos_x, c->pos_y, c->volume, c->label);
+                    c->pos_x, c->pos_y, c->volume, c->opacity, c->speed,
+                    (long long)c->fade_in_ms, (long long)c->fade_out_ms,
+                    (unsigned)c->fade_in_color, (unsigned)c->fade_out_color,
+                    c->scale_x, c->scale_y, c->zoom, c->crop_l, c->crop_r, c->crop_t, c->crop_b,
+                    c->chroma_enabled ? 1 : 0, (unsigned)c->chroma_color, c->chroma_similarity, c->chroma_blend,
+                    c->label);
         }
     }
     fclose(f);
     copy_str(proj->file_path, sizeof(proj->file_path), path);
     proj->dirty = false;
+    gce_project_debug_log(proj, "Project saved: %s clips=%d", path, tl ? tl->clip_count : -1);
     set_err(err, errsz, "Proje kaydedildi");
     return GCE_OK;
 }
@@ -360,11 +427,79 @@ gce_status_t gce_project_load(gce_project_t *proj, gce_ui_timeline_t *tl,
         } else if (tl && strncmp(line, "CLIP\t", 5) == 0) {
             int id=0, asset_id=-1, layer_index=0, kind=0, link_group_id=0, selected=0, flip_h=0, flip_v=0;
             long long start_ms=0, duration_ms=0, source_in_ms=0;
-            float pos_x=0.0f, pos_y=0.0f, volume=1.0f;
+            float pos_x=0.0f, pos_y=0.0f, volume=1.0f, opacity=1.0f, speed=1.0f;
+            float scale_x=1.0f, scale_y=1.0f, zoom=1.0f;
+            float crop_l=0.0f, crop_r=0.0f, crop_t=0.0f, crop_b=0.0f;
+            int chroma_enabled=0; unsigned chroma_color=0x00FF00u; float chroma_similarity=0.40f, chroma_blend=0.10f;
+            long long fade_in_ms=0, fade_out_ms=0;
+            unsigned fade_in_color=0, fade_out_color=0;
             char label[64] = "";
-            int n = sscanf(line+5, "%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%d\t%d\t%d\t%d\t%f\t%f\t%f\t%63[^\n]",
+            int n = sscanf(line+5, "%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%d\t%d\t%d\t%d\t%f\t%f\t%f\t%f\t%f\t%lld\t%lld\t%u\t%u\t%f\t%f\t%f\t%f\t%f\t%f\t%f\t%d\t%u\t%f\t%f\t%63[^\n]",
                            &id,&asset_id,&layer_index,&kind,&start_ms,&duration_ms,&source_in_ms,
-                           &link_group_id,&selected,&flip_h,&flip_v,&pos_x,&pos_y,&volume,label);
+                           &link_group_id,&selected,&flip_h,&flip_v,&pos_x,&pos_y,&volume,&opacity,&speed,&fade_in_ms,&fade_out_ms,&fade_in_color,&fade_out_color,&scale_x,&scale_y,&zoom,&crop_l,&crop_r,&crop_t,&crop_b,&chroma_enabled,&chroma_color,&chroma_similarity,&chroma_blend,label);
+            if (n < 32) {
+                chroma_enabled = 0; chroma_color = 0x00FF00u; chroma_similarity = 0.40f; chroma_blend = 0.10f;
+                n = sscanf(line+5, "%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%d\t%d\t%d\t%d\t%f\t%f\t%f\t%f\t%f\t%lld\t%lld\t%u\t%u\t%f\t%f\t%f\t%f\t%f\t%f\t%f\t%63[^\n]",
+                           &id,&asset_id,&layer_index,&kind,&start_ms,&duration_ms,&source_in_ms,
+                           &link_group_id,&selected,&flip_h,&flip_v,&pos_x,&pos_y,&volume,&opacity,&speed,&fade_in_ms,&fade_out_ms,&fade_in_color,&fade_out_color,&scale_x,&scale_y,&zoom,&crop_l,&crop_r,&crop_t,&crop_b,label);
+            }
+            if (n < 28) {
+                crop_l = crop_r = crop_t = crop_b = 0.0f;
+                n = sscanf(line+5, "%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%d\t%d\t%d\t%d\t%f\t%f\t%f\t%f\t%f\t%lld\t%lld\t%u\t%u\t%f\t%f\t%f\t%63[^\n]",
+                           &id,&asset_id,&layer_index,&kind,&start_ms,&duration_ms,&source_in_ms,
+                           &link_group_id,&selected,&flip_h,&flip_v,&pos_x,&pos_y,&volume,&opacity,&speed,&fade_in_ms,&fade_out_ms,&fade_in_color,&fade_out_color,&scale_x,&scale_y,&zoom,label);
+            }
+            if (n < 24) {
+                scale_x = 1.0f; scale_y = 1.0f; zoom = 1.0f;
+                n = sscanf(line+5, "%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%d\t%d\t%d\t%d\t%f\t%f\t%f\t%f\t%f\t%lld\t%lld\t%u\t%u\t%63[^\n]",
+                           &id,&asset_id,&layer_index,&kind,&start_ms,&duration_ms,&source_in_ms,
+                           &link_group_id,&selected,&flip_h,&flip_v,&pos_x,&pos_y,&volume,&opacity,&speed,&fade_in_ms,&fade_out_ms,&fade_in_color,&fade_out_color,label);
+            }
+            if (n >= 21 && fade_out_ms >= 1900 && fade_out_ms <= 2100 && (fade_in_color > 0xFFFFFFu || fade_out_color > 0xFFFFFFu)) {
+                unsigned mm = (fade_in_color > 0x80000000u) ? (0x100000000u - fade_in_color) : fade_in_color;
+                unsigned dd = (fade_out_color > 0x80000000u) ? (0x100000000u - fade_out_color) : fade_out_color;
+                char real_label[64];
+                if (label[0] == ' ') snprintf(real_label, sizeof(real_label), "%lld-%02u-%02u%.44s", fade_out_ms, mm, dd, label);
+                else snprintf(real_label, sizeof(real_label), "%lld-%02u-%02u %.43s", fade_out_ms, mm, dd, label);
+                speed = 1.0f; fade_in_ms = 0; fade_out_ms = 0; fade_in_color = 0; fade_out_color = 0;
+                snprintf(label, sizeof(label), "%s", real_label);
+                gce_project_debug_log(proj, "CLIP repaired mangled21 id=%d", id);
+            }
+            if (n < 21) {
+                fade_in_color = 0; fade_out_color = 0;
+                n = sscanf(line+5, "%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%d\t%d\t%d\t%d\t%f\t%f\t%f\t%f\t%f\t%lld\t%lld\t%63[^\n]",
+                           &id,&asset_id,&layer_index,&kind,&start_ms,&duration_ms,&source_in_ms,
+                           &link_group_id,&selected,&flip_h,&flip_v,&pos_x,&pos_y,&volume,&opacity,&speed,&fade_in_ms,&fade_out_ms,label);
+                /* old 18-field format (no speed) can be misparsed as 19-field; detect and fallback */
+                bool misparse_old18 = (n >= 19 && speed < 0.25f);
+                if (!misparse_old18 && n >= 19 && label[0] == '-' && fade_out_ms >= 1900 && fade_out_ms <= 2100) misparse_old18 = true;
+                if (misparse_old18) {
+                    speed = 1.0f;
+                    long long fi2=0, fo2=0; char lb2[64]="";
+                    int n2 = sscanf(line+5, "%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%d\t%d\t%d\t%d\t%f\t%f\t%f\t%f\t%lld\t%lld\t%63[^\n]",
+                                   &id,&asset_id,&layer_index,&kind,&start_ms,&duration_ms,&source_in_ms,
+                                   &link_group_id,&selected,&flip_h,&flip_v,&pos_x,&pos_y,&volume,&opacity,&fi2,&fo2,lb2);
+                    if (n2 >= 17) { fade_in_ms = fi2; fade_out_ms = fo2; snprintf(label, sizeof(label), "%s", lb2); n = n2; gce_project_debug_log(proj, "CLIP parse fallback(old18) id=%d asset=%d", id, asset_id); }
+                }
+                if (n < 18) {
+                    speed = 1.0f;
+                    n = sscanf(line+5, "%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%d\t%d\t%d\t%d\t%f\t%f\t%f\t%f\t%lld\t%lld\t%63[^\n]",
+                               &id,&asset_id,&layer_index,&kind,&start_ms,&duration_ms,&source_in_ms,
+                               &link_group_id,&selected,&flip_h,&flip_v,&pos_x,&pos_y,&volume,&opacity,&fade_in_ms,&fade_out_ms,label);
+                    if (n < 17) {
+                        opacity = 1.0f; fade_in_ms = 0; fade_out_ms = 0; speed = 1.0f;
+                        n = sscanf(line+5, "%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%d\t%d\t%d\t%d\t%f\t%f\t%f\t%lld\t%lld\t%63[^\n]",
+                                   &id,&asset_id,&layer_index,&kind,&start_ms,&duration_ms,&source_in_ms,
+                                   &link_group_id,&selected,&flip_h,&flip_v,&pos_x,&pos_y,&volume,&fade_in_ms,&fade_out_ms,label);
+                        if (n < 16) {
+                            fade_in_ms = 0; fade_out_ms = 0; opacity = 1.0f; speed = 1.0f;
+                            n = sscanf(line+5, "%d\t%d\t%d\t%d\t%lld\t%lld\t%lld\t%d\t%d\t%d\t%d\t%f\t%f\t%f\t%63[^\n]",
+                                       &id,&asset_id,&layer_index,&kind,&start_ms,&duration_ms,&source_in_ms,
+                                       &link_group_id,&selected,&flip_h,&flip_v,&pos_x,&pos_y,&volume,label);
+                        }
+                    }
+                }
+            }
             if (n >= 7) {
                 if (tl->clip_count >= tl->clip_cap) {
                     int ncap = tl->clip_cap == 0 ? 16 : tl->clip_cap * 2;
@@ -379,6 +514,43 @@ gce_status_t gce_project_load(gce_project_t *proj, gce_ui_timeline_t *tl,
                 c->link_group_id = link_group_id; c->selected = selected ? true : false;
                 c->flip_h = flip_h ? true : false; c->flip_v = flip_v ? true : false;
                 c->pos_x = pos_x; c->pos_y = pos_y; c->volume = (n >= 14 ? volume : 1.0f);
+                c->opacity = (opacity < 0.0f) ? 0.0f : (opacity > 1.0f ? 1.0f : opacity);
+                /* treat contaminated 0.25 default as 1.0; valid minimum stays 0.25 via UI */
+                float old_speed_val = speed;
+                if (speed <= 0.001f || (speed > 0.249f && speed < 0.251f)) { speed = 1.0f; gce_project_debug_log(proj, "CLIP speed normalized id=%d %.3f->1.000", id, old_speed_val); }
+                else if (speed < 0.25f) speed = 0.25f;
+                if (speed > 4.0f) speed = 4.0f;
+                c->speed = speed;
+                if (scale_x < 0.1f) scale_x = 0.1f;
+                if (scale_x > 10.0f) scale_x = 10.0f;
+                if (scale_y < 0.1f) scale_y = 0.1f;
+                if (scale_y > 10.0f) scale_y = 10.0f;
+                if (zoom < 0.1f) zoom = 0.1f;
+                if (zoom > 10.0f) zoom = 10.0f;
+                c->scale_x = scale_x; c->scale_y = scale_y; c->zoom = zoom;
+                if (crop_l < 0.0f) crop_l = 0.0f;
+                if (crop_l > 0.99f) crop_l = 0.99f;
+                if (crop_r < 0.0f) crop_r = 0.0f;
+                if (crop_r > 0.99f) crop_r = 0.99f;
+                if (crop_t < 0.0f) crop_t = 0.0f;
+                if (crop_t > 0.99f) crop_t = 0.99f;
+                if (crop_b < 0.0f) crop_b = 0.0f;
+                if (crop_b > 0.99f) crop_b = 0.99f;
+                if (crop_l + crop_r > 0.99f) { float _s=0.99f/(crop_l+crop_r); crop_l*=_s; crop_r*=_s; }
+                if (crop_t + crop_b > 0.99f) { float _s=0.99f/(crop_t+crop_b); crop_t*=_s; crop_b*=_s; }
+                c->crop_l = crop_l; c->crop_r = crop_r; c->crop_t = crop_t; c->crop_b = crop_b;
+                c->chroma_enabled = chroma_enabled ? true : false;
+                c->chroma_color = (uint32_t)chroma_color & 0xFFFFFFu;
+                if (chroma_similarity < 0.0f) chroma_similarity = 0.0f;
+                if (chroma_similarity > 1.0f) chroma_similarity = 1.0f;
+                if (chroma_blend < 0.0f) chroma_blend = 0.0f;
+                if (chroma_blend > 1.0f) chroma_blend = 1.0f;
+                c->chroma_similarity = chroma_similarity;
+                c->chroma_blend = chroma_blend;
+                c->fade_in_ms = fade_in_ms < 0 ? 0 : fade_in_ms;
+                c->fade_out_ms = fade_out_ms < 0 ? 0 : fade_out_ms;
+                c->fade_in_color = ((uint32_t)fade_in_color > 0xFFFFFFu) ? 0u : (uint32_t)fade_in_color;
+                c->fade_out_color = ((uint32_t)fade_out_color > 0xFFFFFFu) ? 0u : (uint32_t)fade_out_color;
                 copy_str(c->label, sizeof(c->label), label[0] ? label : "Clip");
             }
         }
@@ -397,6 +569,7 @@ gce_status_t gce_project_load(gce_project_t *proj, gce_ui_timeline_t *tl,
     }
     copy_str(proj->file_path, sizeof(proj->file_path), path);
     proj->dirty = false;
+    gce_project_debug_log(proj, "Project loaded: %s assets=%d clips=%d", path, proj->next_asset_id, tl ? tl->clip_count : -1);
     set_err(err, errsz, "Proje yuklendi");
     return GCE_OK;
 }

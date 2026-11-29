@@ -27,6 +27,7 @@ typedef struct {
     char path[GCE_MAX_PATH];
     gce_asset_type_t type;
     int64_t duration_ms; /* 0 if unknown/probed unavailable */
+    bool selected;
 } gce_asset_t;
 
 typedef struct {
@@ -61,5 +62,7 @@ gce_status_t gce_project_load(gce_project_t *proj, gce_ui_timeline_t *tl,
                                const char *path, char *err, size_t errsz);
 void gce_project_remove_asset(gce_project_t *proj, int asset_id);
 const char *gce_asset_type_name(gce_asset_type_t t);
+void gce_project_debug_log(const gce_project_t *proj, const char *fmt, ...);
+void gce_project_install_crash_handlers(void);
 
 #endif /* GCE_UI_PROJECT_H */

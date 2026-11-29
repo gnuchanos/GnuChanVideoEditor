@@ -54,6 +54,7 @@ typedef struct gce_preview_t {
     pthread_t thread;
     bool thread_running;
     bool shutdown;
+    bool export_paused;
 
     /* prioritized request queue: current/high-priority slot + prefetch slots */
     gce_preview_req_t req_current;
@@ -88,6 +89,11 @@ typedef struct gce_preview_t {
     void *audio;
     /* waveform cache (private impl in .c) */
     void *wave_cache;
+
+    /* last composited canvas for color picking (UI thread) */
+    uint8_t *pick_canvas;
+    int pick_w, pick_h;
+    int pick_view_x, pick_view_y; /* monitor view origin where canvas was drawn */
 } gce_preview_t;
 
 gce_status_t gce_preview_init(gce_preview_t *pv, Display *dpy, int screen);
@@ -111,10 +117,13 @@ bool gce_preview_render_timeline(gce_preview_t *pv, Display *dpy, Drawable d, GC
 void gce_preview_audio_update(gce_preview_t *pv, bool playing, int64_t playhead_ms,
                               const gce_project_t *proj, const gce_ui_timeline_t *tl);
 void gce_preview_set_master(gce_preview_t *pv, float volume, bool muted);
+void gce_preview_set_export_paused(gce_preview_t *pv, bool paused);
 /* Returns cached waveform min/max peaks for asset audio range. Bins clamped to <=512. Returns true if ready. */
 bool gce_preview_get_waveform(gce_preview_t *pv, int asset_id, const char *path, int64_t src_ms, int64_t dur_ms, int bins, float *out_min, float *out_max);
 void gce_preview_set_zoom(gce_preview_t *pv, float zoom);
 float gce_preview_get_zoom(const gce_preview_t *pv);
 float gce_preview_get_fps(const gce_preview_t *pv);
+/* Sample color from last composited preview canvas. mx,my are window coords. Returns true if picked. */
+bool gce_preview_pick_color(const gce_preview_t *pv, int mx, int my, uint32_t *out_rgb);
 
 #endif /* GCE_UI_PREVIEW_H */

@@ -33,6 +33,23 @@ typedef struct {
     float pos_x;   /* visual offset in output pixels */
     float pos_y;   /* visual offset in output pixels */
     float volume;  /* 0.0 .. 2.0, default 1.0 (used for audio components) */
+    float opacity; /* 0.0 .. 1.0, default 1.0 (video/image) */
+    float speed;   /* 0.25 .. 4.0, default 1.0 */
+    float scale_x; /* 0.1 .. 10.0, default 1.0 */
+    float scale_y; /* 0.1 .. 10.0, default 1.0 */
+    float zoom;    /* 0.1 .. 10.0, default 1.0 (uniform) */
+    float crop_l;  /* 0.0 .. 0.99, fraction from left */
+    float crop_r;  /* 0.0 .. 0.99, fraction from right */
+    float crop_t;  /* 0.0 .. 0.99, fraction from top */
+    float crop_b;  /* 0.0 .. 0.99, fraction from bottom */
+    bool chroma_enabled;
+    uint32_t chroma_color;   /* 0xRRGGBB */
+    float chroma_similarity; /* 0.0 .. 1.0 */
+    float chroma_blend;      /* 0.0 .. 1.0 */
+    int64_t fade_in_ms;  /* 0..10000 */
+    int64_t fade_out_ms; /* 0..10000 */
+    uint32_t fade_in_color;  /* 0xRRGGBB, default 0x000000 */
+    uint32_t fade_out_color; /* 0xRRGGBB, default 0x000000 */
     char label[64];
 } gce_tl_clip_t;
 

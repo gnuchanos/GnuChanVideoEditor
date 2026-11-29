@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ui/ui_export.h"
 
+#include "common/log.h"
+
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
@@ -30,6 +32,8 @@ typedef struct {
     struct SwsContext *sws;
     int sws_src_w, sws_src_h, sws_src_fmt, sws_out_w, sws_out_h, sws_rot;
     int64_t last_pts_ms;
+    int64_t decoded_pts_ms;
+    int64_t decoded_dur_ms;
     uint8_t *rgba;
     int rgba_w, rgba_h;
     int rgba_linesize;
@@ -126,7 +130,7 @@ static bool exp_src_open_image(exp_src_t *s, const char *path) {
                     int w = s->frame->width, h = s->frame->height;
                     if (w > 0 && h > 0) {
                         int rot = exp_frame_rotation_deg(s->frame);
-                        struct SwsContext *sws = sws_getContext(w,h,s->dec->pix_fmt,w,h,AV_PIX_FMT_RGBA,SWS_BILINEAR,NULL,NULL,NULL);
+                        struct SwsContext *sws = sws_getContext(w,h,s->dec->pix_fmt,w,h,AV_PIX_FMT_RGBA,SWS_FAST_BILINEAR,NULL,NULL,NULL);
                         if (sws) {
                             int linesize = w * 4;
                             uint8_t *buf = (uint8_t*)malloc((size_t)linesize*h);
@@ -177,10 +181,10 @@ static bool exp_src_decode_at(exp_src_t *s, int64_t local_ms, int out_w, int out
         if (out_w <= 0) out_w = s->img_w;
         if (out_h <= 0) out_h = s->img_h;
         if (s->rgba && s->rgba_w == out_w && s->rgba_h == out_h && s->valid) return true;
-        struct SwsContext *sws = sws_getContext(s->img_w,s->img_h,AV_PIX_FMT_RGBA,out_w,out_h,AV_PIX_FMT_RGBA,SWS_BILINEAR,NULL,NULL,NULL);
+        struct SwsContext *sws = sws_getContext(s->img_w,s->img_h,AV_PIX_FMT_RGBA,out_w,out_h,AV_PIX_FMT_RGBA,SWS_FAST_BILINEAR,NULL,NULL,NULL);
         if (!sws) return false;
         int linesize = out_w*4;
-        uint8_t *buf = (uint8_t*)malloc((size_t)linesize*out_h);
+        uint8_t *buf = (uint8_t*)malloc((size_t)linesize*(out_h+2));
         if (!buf) { sws_freeContext(sws); return false; }
         uint8_t *srcd[4]={s->img_data,NULL,NULL,NULL}; int srcls[4]={s->img_linesize,0,0,0};
         uint8_t *dstd[4]={buf,NULL,NULL,NULL}; int dstls[4]={linesize,0,0,0};
@@ -191,6 +195,12 @@ static bool exp_src_decode_at(exp_src_t *s, int64_t local_ms, int out_w, int out
     }
     if (!s->fmt || !s->dec) return false;
     if (local_ms < 0) local_ms = 0;
+    if (s->valid && s->rgba && s->rgba_w == out_w && s->rgba_h == out_h && s->decoded_dur_ms > 0) {
+        int64_t tol = s->decoded_dur_ms > 40 ? s->decoded_dur_ms : 40;
+        if (local_ms >= s->decoded_pts_ms - 10 && local_ms < s->decoded_pts_ms + tol) {
+            return true;
+        }
+    }
     bool need_seek = !s->valid || local_ms < s->last_pts_ms - 200 || local_ms > s->last_pts_ms + 2000;
     if (need_seek) {
         int64_t ts = av_rescale_q(local_ms, (AVRational){1,1000}, s->st->time_base);
@@ -227,20 +237,20 @@ static bool exp_src_decode_at(exp_src_t *s, int64_t local_ms, int out_w, int out
                 if (!s->sws || s->sws_src_w != s->frame->width || s->sws_src_h != s->frame->height || s->sws_src_fmt != (int)s->frame->format || s->sws_out_w != sw || s->sws_out_h != sh) {
                     if (s->sws) sws_freeContext(s->sws);
                     s->sws = sws_getContext(s->frame->width,s->frame->height,(enum AVPixelFormat)s->frame->format,
-                                            sw,sh,AV_PIX_FMT_RGBA,SWS_BILINEAR,NULL,NULL,NULL);
+                                            sw,sh,AV_PIX_FMT_RGBA,SWS_FAST_BILINEAR,NULL,NULL,NULL);
                     s->sws_src_w = s->frame->width; s->sws_src_h = s->frame->height; s->sws_src_fmt = (int)s->frame->format; s->sws_out_w = sw; s->sws_out_h = sh;
                 }
                 if (!s->sws) break;
                 int linesize = out_w*4;
                 if (!s->rgba || s->rgba_w != out_w || s->rgba_h != out_h) {
-                    free(s->rgba); s->rgba = (uint8_t*)malloc((size_t)linesize*out_h);
+                    free(s->rgba); s->rgba = (uint8_t*)malloc((size_t)linesize*(out_h+2));
                     s->rgba_w = out_w; s->rgba_h = out_h; s->rgba_linesize = linesize;
                 }
                 if (!s->rgba) break;
                 uint8_t *scale_buf = s->rgba;
                 uint8_t *tmp = NULL;
                 if (swap || rot == 180) {
-                    tmp = (uint8_t*)malloc((size_t)sw * sh * 4);
+                    tmp = (uint8_t*)malloc((size_t)sw * (sh + 2) * 4);
                     if (!tmp) break;
                     scale_buf = tmp;
                 }
@@ -250,6 +260,15 @@ static bool exp_src_decode_at(exp_src_t *s, int64_t local_ms, int out_w, int out
                 else if (rot == 180) exp_rotate_bgra180(scale_buf, sw, sh, s->rgba);
                 else if (rot == 270) exp_rotate_bgra270(scale_buf, sw, sh, s->rgba);
                 free(tmp);
+                s->decoded_pts_ms = pts_ms;
+                int64_t dur_ms = 0;
+                if (s->frame->duration > 0) dur_ms = av_rescale_q(s->frame->duration, s->st->time_base, (AVRational){1,1000});
+                if (dur_ms <= 0 && s->st->avg_frame_rate.num > 0 && s->st->avg_frame_rate.den > 0)
+                    dur_ms = (int64_t)s->st->avg_frame_rate.den * 1000 / s->st->avg_frame_rate.num;
+                if (dur_ms <= 0 && s->st->r_frame_rate.num > 0 && s->st->r_frame_rate.den > 0)
+                    dur_ms = (int64_t)s->st->r_frame_rate.den * 1000 / s->st->r_frame_rate.num;
+                if (dur_ms <= 0) dur_ms = 34;
+                s->decoded_dur_ms = dur_ms;
                 s->valid = true; got = true;
                 break;
             }
@@ -260,23 +279,153 @@ static bool exp_src_decode_at(exp_src_t *s, int64_t local_ms, int out_w, int out
     return got && s->valid && s->rgba;
 }
 
+static inline void exp_sample_bgra_bilinear(const uint8_t *src, int sw, int sh, int sls, float sx, float sy, uint8_t out[4]) {
+    if (sx < 0) sx = 0;
+    if (sy < 0) sy = 0;
+    if (sx > (float)(sw - 1)) sx = (float)(sw - 1);
+    if (sy > (float)(sh - 1)) sy = (float)(sh - 1);
+    int x0 = (int)sx, y0 = (int)sy;
+    int x1 = x0 + 1; if (x1 >= sw) x1 = sw - 1;
+    int y1 = y0 + 1; if (y1 >= sh) y1 = sh - 1;
+    float fx = sx - (float)x0, fy = sy - (float)y0;
+    float w00 = (1.0f-fx)*(1.0f-fy), w10 = fx*(1.0f-fy), w01 = (1.0f-fx)*fy, w11 = fx*fy;
+    const uint8_t *p00 = src + (size_t)y0*sls + x0*4;
+    const uint8_t *p10 = src + (size_t)y0*sls + x1*4;
+    const uint8_t *p01 = src + (size_t)y1*sls + x0*4;
+    const uint8_t *p11 = src + (size_t)y1*sls + x1*4;
+    for (int c=0;c<4;++c){ float v=p00[c]*w00+p10[c]*w10+p01[c]*w01+p11[c]*w11; if(v<0)v=0; if(v>255)v=255; out[c]=(uint8_t)(v+0.5f); }
+}
+
+static inline float exp_chroma_alpha(uint8_t b, uint8_t g, uint8_t r, uint32_t key_rgb, float similarity, float blend) {
+    float kr = (float)((key_rgb >> 16) & 0xFF) / 255.0f;
+    float kg = (float)((key_rgb >> 8) & 0xFF) / 255.0f;
+    float kb = (float)(key_rgb & 0xFF) / 255.0f;
+    float dr = (float)r / 255.0f - kr;
+    float dg = (float)g / 255.0f - kg;
+    float db = (float)b / 255.0f - kb;
+    float dist = sqrtf(dr*dr + dg*dg + db*db);
+    if (dist <= similarity) return 0.0f;
+    if (blend > 0.0001f && dist < similarity + blend) return (dist - similarity) / blend;
+    return 1.0f;
+}
+
 static void blit_rgba(uint8_t *dst, int dw, int dh, int dls,
                       const uint8_t *src, int sw, int sh, int sls,
-                      int off_x, int off_y, bool flip_h, bool flip_v) {
-    for (int y = 0; y < sh; ++y) {
-        int sy = flip_v ? (sh - 1 - y) : y;
+                      int off_x, int off_y, int dst_w, int dst_h,
+                      float crop_l, float crop_r, float crop_t, float crop_b,
+                      bool flip_h, bool flip_v, float opacity,
+                      bool chroma_enabled, uint32_t chroma_color, float chroma_similarity, float chroma_blend,
+                      int64_t local_ms, int64_t dur_ms, int64_t fade_in_ms, int64_t fade_out_ms,
+                      uint32_t fade_in_color, uint32_t fade_out_color) {
+    if (!dst || !src || opacity <= 0.0f || sw<=0||sh<=0||dst_w<=0||dst_h<=0) return;
+    if (opacity > 1.0f) opacity = 1.0f;
+    if (crop_l < 0.0f) crop_l = 0.0f;
+    if (crop_r < 0.0f) crop_r = 0.0f;
+    if (crop_t < 0.0f) crop_t = 0.0f;
+    if (crop_b < 0.0f) crop_b = 0.0f;
+    if (crop_l + crop_r > 0.99f) { float sc = 0.99f/(crop_l+crop_r); crop_l*=sc; crop_r*=sc; }
+    if (crop_t + crop_b > 0.99f) { float sc = 0.99f/(crop_t+crop_b); crop_t*=sc; crop_b*=sc; }
+    float src_x0 = (float)sw*crop_l, src_y0 = (float)sh*crop_t;
+    float src_cw = (float)sw*(1.0f-crop_l-crop_r), src_ch = (float)sh*(1.0f-crop_t-crop_b);
+    if (src_cw < 1.0f) src_cw = 1.0f;
+    if (src_ch < 1.0f) src_ch = 1.0f;
+
+    float fade_fg = 1.0f;
+    uint32_t fade_fc = 0;
+    bool fade_use_color = false;
+    if (dur_ms > 0 && (fade_in_ms > 0 || fade_out_ms > 0)) {
+        if (fade_in_ms > 0 && local_ms < fade_in_ms) {
+            fade_fg = (local_ms <= 0) ? 0.0f : (float)local_ms / (float)fade_in_ms;
+            fade_fc = fade_in_color; fade_use_color = true;
+        }
+        if (fade_out_ms > 0) {
+            int64_t rem = dur_ms - local_ms;
+            if (rem < fade_out_ms) {
+                float fg2 = (rem <= 0) ? 0.0f : (float)rem / (float)fade_out_ms;
+                if (fg2 < fade_fg) { fade_fg = fg2; fade_fc = fade_out_color; fade_use_color = true; }
+                else if (!fade_use_color) { fade_fg = fg2; fade_fc = fade_out_color; fade_use_color = true; }
+            }
+        }
+        if (fade_fg < 0.0f) fade_fg = 0.0f;
+        if (fade_fg > 1.0f) fade_fg = 1.0f;
+    }
+    uint8_t fade_cr = (uint8_t)((fade_fc >> 16) & 0xFF);
+    uint8_t fade_cg = (uint8_t)((fade_fc >> 8) & 0xFF);
+    uint8_t fade_cb = (uint8_t)(fade_fc & 0xFF);
+    bool has_fade = fade_fg < 0.999f;
+
+    bool no_transform = !flip_h && !flip_v && !chroma_enabled &&
+                        crop_l == 0.0f && crop_r == 0.0f && crop_t == 0.0f && crop_b == 0.0f &&
+                        dst_w == sw && dst_h == sh && src_x0 == 0.0f && src_y0 == 0.0f &&
+                        src_cw == (float)sw && src_ch == (float)sh;
+    if (no_transform) {
+        for (int y = 0; y < dst_h; ++y) {
+            int dy = off_y + y;
+            if (dy < 0 || dy >= dh) continue;
+            int sx0 = 0, dx0 = off_x, copy_w = dst_w;
+            if (dx0 < 0) { sx0 -= dx0; copy_w += dx0; dx0 = 0; }
+            if (dx0 + copy_w > dw) copy_w = dw - dx0;
+            if (copy_w <= 0) continue;
+            const uint8_t *srow = src + (size_t)y * sls + sx0 * 4;
+            uint8_t *drow = dst + (size_t)dy * dls + dx0 * 4;
+            if (!has_fade && opacity >= 0.999f) {
+                memcpy(drow, srow, (size_t)copy_w * 4);
+                for (int x = 0; x < copy_w; ++x) drow[x*4+3] = 255;
+                continue;
+            }
+            for (int x = 0; x < copy_w; ++x) {
+                const uint8_t *sp = srow + x * 4;
+                uint8_t *dp = drow + x * 4;
+                uint8_t sb = sp[0], sg = sp[1], sr = sp[2];
+                if (has_fade) {
+                    sb = (uint8_t)(sb * fade_fg + fade_cb * (1.0f - fade_fg));
+                    sg = (uint8_t)(sg * fade_fg + fade_cg * (1.0f - fade_fg));
+                    sr = (uint8_t)(sr * fade_fg + fade_cr * (1.0f - fade_fg));
+                }
+                int alpha = (int)(opacity * 255.0f + 0.5f);
+                if (alpha >= 255) { dp[0]=sb; dp[1]=sg; dp[2]=sr; dp[3]=255; }
+                else if (alpha > 0) {
+                    int ia = 255 - alpha;
+                    dp[0] = (uint8_t)((sb * alpha + dp[0] * ia) / 255);
+                    dp[1] = (uint8_t)((sg * alpha + dp[1] * ia) / 255);
+                    dp[2] = (uint8_t)((sr * alpha + dp[2] * ia) / 255);
+                    dp[3] = 255;
+                }
+            }
+        }
+        return;
+    }
+
+    for (int y = 0; y < dst_h; ++y) {
         int dy = off_y + y;
         if (dy < 0 || dy >= dh) continue;
-        const uint8_t *srow = src + sy * sls;
-        uint8_t *drow = dst + dy * dls;
-        for (int x = 0; x < sw; ++x) {
-            int sx = flip_h ? (sw - 1 - x) : x;
+        uint8_t *drow = dst + (size_t)dy * dls;
+        for (int x = 0; x < dst_w; ++x) {
             int dx = off_x + x;
             if (dx < 0 || dx >= dw) continue;
-            const uint8_t *sp = srow + sx * 4;
+            float sxf = src_x0 + ((float)x + 0.5f) * src_cw / (float)dst_w - 0.5f;
+            float syf = src_y0 + ((float)y + 0.5f) * src_ch / (float)dst_h - 0.5f;
+            if (flip_h) sxf = (src_x0 + src_cw - 0.5f) - ((float)x + 0.5f) * src_cw / (float)dst_w + 0.5f;
+            if (flip_v) syf = (src_y0 + src_ch - 0.5f) - ((float)y + 0.5f) * src_ch / (float)dst_h + 0.5f;
+            uint8_t sp[4]; exp_sample_bgra_bilinear(src, sw, sh, sls, sxf, syf, sp);
+            if (has_fade) {
+                sp[0] = (uint8_t)(sp[0] * fade_fg + fade_cb * (1.0f - fade_fg));
+                sp[1] = (uint8_t)(sp[1] * fade_fg + fade_cg * (1.0f - fade_fg));
+                sp[2] = (uint8_t)(sp[2] * fade_fg + fade_cr * (1.0f - fade_fg));
+            }
+            float ca = chroma_enabled ? exp_chroma_alpha(sp[0], sp[1], sp[2], chroma_color, chroma_similarity, chroma_blend) : 1.0f;
+            int alpha = (int)(opacity * ca * 255.0f + 0.5f);
+            if (alpha <= 0) continue;
             uint8_t *dp = drow + dx * 4;
-            /* RGBA over black: just copy, treat as opaque for MVP */
-            dp[0]=sp[0]; dp[1]=sp[1]; dp[2]=sp[2]; dp[3]=255;
+            if (alpha >= 255) {
+                dp[0]=sp[0]; dp[1]=sp[1]; dp[2]=sp[2]; dp[3]=255;
+            } else {
+                int ia = 255 - alpha;
+                dp[0] = (uint8_t)((sp[0] * alpha + dp[0] * ia) / 255);
+                dp[1] = (uint8_t)((sp[1] * alpha + dp[1] * ia) / 255);
+                dp[2] = (uint8_t)((sp[2] * alpha + dp[2] * ia) / 255);
+                dp[3] = 255;
+            }
         }
     }
 }
@@ -290,6 +439,7 @@ int gce_export_mp4(const gce_project_t *proj, const gce_ui_timeline_t *tl,
     if (out_w < 16 || out_h < 16) { set_err(err,errsz,"invalid output size"); return -1; }
     if (out_w % 2) out_w++;
     if (out_h % 2) out_h++;
+    gce_log(GCE_LOG_INFO, "export", "start out=%dx%d master=%.2f muted=%d clips=%d path=%s", out_w, out_h, master_volume, master_muted?1:0, tl->clip_count, out_path);
     float master = master_muted ? 0.0f : master_volume;
     if (master < 0.0f) master = 0.0f;
     if (master > 2.0f) master = 2.0f;
@@ -375,7 +525,7 @@ int gce_export_mp4(const gce_project_t *proj, const gce_ui_timeline_t *tl,
     av_frame_get_buffer(vframe, 32);
     uint8_t *canvas = (uint8_t*)malloc((size_t)out_w*out_h*4);
     AVPacket *pkt = av_packet_alloc();
-    struct SwsContext *rgb2yuv = sws_getContext(out_w,out_h,AV_PIX_FMT_RGBA,out_w,out_h,venc->pix_fmt,SWS_BILINEAR,NULL,NULL,NULL);
+    struct SwsContext *rgb2yuv = sws_getContext(out_w,out_h,AV_PIX_FMT_RGBA,out_w,out_h,venc->pix_fmt,SWS_FAST_BILINEAR,NULL,NULL,NULL);
 
     /* source cache by asset id */
     typedef struct { int asset_id; exp_src_t src; bool used; bool is_audio; } src_slot_t;
@@ -387,52 +537,71 @@ int gce_export_mp4(const gce_project_t *proj, const gce_ui_timeline_t *tl,
         memset(canvas, 0, (size_t)out_w*out_h*4);
 
         /* find topmost visible video clip (same as preview: layer 0 highest priority) */
-        int best_ci = -1; int best_layer = 1000000;
-        for (int i = 0; i < tl->clip_count; ++i) {
+        /* composite visible video clips bottom-to-top (higher layer_index first, layer 0 topmost) */
+        int vis[128]; int vn = 0;
+        for (int i = 0; i < tl->clip_count && vn < 128; ++i) {
             const gce_tl_clip_t *c = &tl->clips[i];
             if (c->kind != GCE_TL_CLIP_VIDEO) continue;
             if (t_ms < c->start_ms || t_ms >= c->start_ms + c->duration_ms) continue;
-            if (best_ci < 0 || c->layer_index < best_layer) { best_ci = i; best_layer = c->layer_index; }
+            vis[vn++] = i;
         }
-        if (best_ci >= 0) {
-            const gce_tl_clip_t *clip = &tl->clips[best_ci];
+        for (int i = 0; i < vn - 1; ++i) {
+            for (int j = i + 1; j < vn; ++j) {
+                if (tl->clips[vis[j]].layer_index > tl->clips[vis[i]].layer_index) { int tmp = vis[i]; vis[i] = vis[j]; vis[j] = tmp; }
+            }
+        }
+        for (int vi = 0; vi < vn; ++vi) {
+            const gce_tl_clip_t *clip = &tl->clips[vis[vi]];
+            if (clip->opacity <= 0.0f) continue;
             const gce_asset_t *asset = NULL;
             for (int i=0;i<GCE_MAX_ASSETS;i++) if (proj->assets[i].used && proj->assets[i].id == clip->asset_id) { asset = &proj->assets[i]; break; }
-            if (asset && asset->type != GCE_ASSET_AUDIO) {
-                /* get or open source slot */
-                src_slot_t *sl = NULL;
-                for (int i=0;i<GCE_MAX_ASSETS;i++) if (slots[i].used && slots[i].asset_id == asset->id) { sl=&slots[i]; break; }
-                if (!sl) {
-                    for (int i=0;i<GCE_MAX_ASSETS;i++) if (!slots[i].used) { sl=&slots[i]; break; }
-                    if (sl) {
-                        sl->used=true; sl->asset_id=asset->id; sl->is_audio=false;
-                        bool ok = (asset->type == GCE_ASSET_IMAGE) ? exp_src_open_image(&sl->src, asset->path)
-                                                                   : exp_src_open_video(&sl->src, asset->path);
-                        if (!ok) { sl->used=false; sl=NULL; }
-                    }
-                }
+            if (!asset || asset->type == GCE_ASSET_AUDIO) continue;
+            /* get or open source slot */
+            src_slot_t *sl = NULL;
+            for (int i=0;i<GCE_MAX_ASSETS;i++) if (slots[i].used && slots[i].asset_id == asset->id) { sl=&slots[i]; break; }
+            if (!sl) {
+                for (int i=0;i<GCE_MAX_ASSETS;i++) if (!slots[i].used) { sl=&slots[i]; break; }
                 if (sl) {
-                    int64_t local_ms = clip->source_in_ms + (t_ms - clip->start_ms);
-                    if (local_ms < 0) local_ms = 0;
-                    /* decode at source size then scale to fit output preserving aspect */
-                    int sw=out_w, sh=out_h;
-                    if (sl->src.is_image) { sw=sl->src.img_w; sh=sl->src.img_h; }
-                    else if (sl->src.dec) { sw=sl->src.dec->width; sh=sl->src.dec->height; }
-                    if (sl->src.rot_deg == 90 || sl->src.rot_deg == 270) { int tmp=sw; sw=sh; sh=tmp; }
-                    if (sw<=0) sw=out_w;
-                    if (sh<=0) sh=out_h;
-                    /* fit into out_w/out_h preserving aspect */
-                    float ar = (float)sw/(float)sh;
-                    int fw = out_w, fh = (int)(out_w/ar);
-                    if (fh > out_h) { fh = out_h; fw = (int)(out_h*ar); }
-                    if (fw < 2) fw = 2;
-                    if (fh < 2) fh = 2;
-                    if (exp_src_decode_at(&sl->src, local_ms, fw, fh)) {
-                        int off_x = (out_w - fw)/2 + (int)clip->pos_x;
-                        int off_y = (out_h - fh)/2 + (int)clip->pos_y;
-                        blit_rgba(canvas, out_w, out_h, out_w*4, sl->src.rgba, sl->src.rgba_w, sl->src.rgba_h, sl->src.rgba_linesize, off_x, off_y, clip->flip_h, clip->flip_v);
-                    }
+                    sl->used=true; sl->asset_id=asset->id; sl->is_audio=false;
+                    bool ok = (asset->type == GCE_ASSET_IMAGE) ? exp_src_open_image(&sl->src, asset->path)
+                                                               : exp_src_open_video(&sl->src, asset->path);
+                    if (!ok) { sl->used=false; sl=NULL; }
                 }
+            }
+            if (!sl) continue;
+            float spd = clip->speed > 0.0f ? clip->speed : 1.0f;
+            int64_t local_ms = clip->source_in_ms + (int64_t)((double)(t_ms - clip->start_ms) * spd);
+            if (local_ms < 0) local_ms = 0;
+            int sw=out_w, sh=out_h;
+            if (sl->src.is_image) { sw=sl->src.img_w; sh=sl->src.img_h; }
+            else if (sl->src.dec) { sw=sl->src.dec->width; sh=sl->src.dec->height; }
+            if (sl->src.rot_deg == 90 || sl->src.rot_deg == 270) { int tmp=sw; sw=sh; sh=tmp; }
+            if (sw<=0) sw=out_w;
+            if (sh<=0) sh=out_h;
+            float ar = (float)sw/(float)sh;
+            int fw = out_w, fh = (int)(out_w/ar);
+            if (fh > out_h) { fh = out_h; fw = (int)(out_h*ar); }
+            float cz = clip->zoom > 0.0f ? clip->zoom : 1.0f;
+            float csx = clip->scale_x > 0.0f ? clip->scale_x : 1.0f;
+            float csy = clip->scale_y > 0.0f ? clip->scale_y : 1.0f;
+            fw = (int)((float)fw * cz * csx);
+            fh = (int)((float)fh * cz * csy);
+            if (fw < 2) fw = 2;
+            if (fh < 2) fh = 2;
+            if (fw > 8192) fw = 8192;
+            if (fh > 8192) fh = 8192;
+            if (exp_src_decode_at(&sl->src, local_ms, fw, fh)) {
+                int fw2 = sl->src.rgba_w, fh2 = sl->src.rgba_h, sls2 = sl->src.rgba_linesize;
+                float cl = clip->crop_l, crp = clip->crop_r, ct = clip->crop_t, cb = clip->crop_b;
+                float crop_wf = 1.0f - cl - crp; if (crop_wf < 0.1f) crop_wf = 0.1f;
+                float crop_hf = 1.0f - ct - cb; if (crop_hf < 0.1f) crop_hf = 0.1f;
+                int crop_dw = (int)((float)fw2 * crop_wf); if (crop_dw < 1) crop_dw = 1;
+                int crop_dh = (int)((float)fh2 * crop_hf); if (crop_dh < 1) crop_dh = 1;
+                int off_x = (out_w - crop_dw)/2 + (int)clip->pos_x;
+                int off_y = (out_h - crop_dh)/2 + (int)clip->pos_y;
+                int64_t local_tl_ms = t_ms - clip->start_ms;
+                blit_rgba(canvas, out_w, out_h, out_w*4, sl->src.rgba, fw2, fh2, sls2, off_x, off_y, crop_dw, crop_dh, cl, crp, ct, cb, clip->flip_h, clip->flip_v, clip->opacity, clip->chroma_enabled, clip->chroma_color, clip->chroma_similarity, clip->chroma_blend,
+                          local_tl_ms, clip->duration_ms, clip->fade_in_ms, clip->fade_out_ms, clip->fade_in_color, clip->fade_out_color);
             }
         }
 
@@ -501,12 +670,13 @@ int gce_export_mp4(const gce_project_t *proj, const gce_ui_timeline_t *tl,
                     }
                 }
                 if (adec && swr) {
+                    float spd = c->speed > 0.0f ? c->speed : 1.0f;
                     int64_t clip_start_samp = (c->start_ms * ar) / 1000;
                     int64_t clip_dur_samp = (c->duration_ms * ar) / 1000;
                     int64_t src_off_samp = (c->source_in_ms * ar) / 1000;
                     int64_t src_cursor = -1; /* in output samples (ar) */
                     int64_t src_target_start = src_off_samp;
-                    int64_t src_target_end = src_off_samp + clip_dur_samp;
+                    int64_t src_target_end = src_off_samp + (int64_t)((double)clip_dur_samp * spd);
                     /* seek to source_in */
                     if (c->source_in_ms > 0) {
                         int64_t seek_ts = av_rescale_q(c->source_in_ms, (AVRational){1,1000}, afmt->streams[astream]->time_base);
@@ -547,9 +717,20 @@ int gce_export_mp4(const gce_project_t *proj, const gce_ui_timeline_t *tl,
                                 int64_t src_s = src_cursor + s;
                                 if (src_s < src_target_start) continue;
                                 if (src_s >= src_target_end) { decoding_done = true; break; }
-                                int64_t dst_s = clip_start_samp + (src_s - src_target_start);
-                                if (dst_s >= 0 && dst_s < total_samples) {
+                                int64_t tl_off = (int64_t)((double)(src_s - src_target_start) / (double)spd);
+                                int64_t dst_s = clip_start_samp + tl_off;
+                                if (dst_s >= clip_start_samp && dst_s < clip_start_samp + clip_dur_samp && dst_s >= 0 && dst_s < total_samples) {
                                     float vol = c->volume * master;
+                                    int64_t local_samp = tl_off;
+                                    int64_t fin_s = (c->fade_in_ms * ar) / 1000;
+                                    int64_t fout_s = (c->fade_out_ms * ar) / 1000;
+                                    int64_t dur_s = clip_dur_samp;
+                                    float fg = 1.0f;
+                                    if (fin_s > 0 && local_samp < fin_s) fg *= (local_samp <= 0) ? 0.0f : (float)local_samp / (float)fin_s;
+                                    if (fout_s > 0 && dur_s > 0) { int64_t rem = dur_s - local_samp; if (rem < fout_s) fg *= (rem <= 0) ? 0.0f : (float)rem / (float)fout_s; }
+                                    if (fg < 0.0f) fg = 0.0f;
+                                    if (fg > 1.0f) fg = 1.0f;
+                                    vol *= fg;
                                     mix_l[dst_s] += outbufs[0][s] * vol;
                                     mix_r[dst_s] += outbufs[1][s] * vol;
                                 }
