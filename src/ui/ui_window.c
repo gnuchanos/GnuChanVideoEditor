@@ -4,6 +4,7 @@
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/Xatom.h>
 #include <X11/keysym.h>
 #include <X11/cursorfont.h>
 #include <ctype.h>
@@ -376,9 +377,18 @@ static bool project_click(Display *dpy, Drawable d, GC gc, const gce_ui_layout_t
             for (int i = 0; i < GCE_MAX_ASSETS; ++i)
                 if (app->project.assets[i].used && app->project.assets[i].id == id) { app->project.assets[i].selected = !app->project.assets[i].selected; break; }
         } else {
-            project_clear_asset_selection(&app->project);
-            for (int i = 0; i < GCE_MAX_ASSETS; ++i)
-                if (app->project.assets[i].used && app->project.assets[i].id == id) { app->project.assets[i].selected = true; break; }
+            bool was_selected = false;
+            int selected_count = 0;
+            for (int i = 0; i < GCE_MAX_ASSETS; ++i) {
+                if (!app->project.assets[i].used) continue;
+                if (app->project.assets[i].selected) selected_count++;
+                if (app->project.assets[i].id == id && app->project.assets[i].selected) was_selected = true;
+            }
+            if (!(was_selected && selected_count > 1)) {
+                project_clear_asset_selection(&app->project);
+                for (int i = 0; i < GCE_MAX_ASSETS; ++i)
+                    if (app->project.assets[i].used && app->project.assets[i].id == id) { app->project.assets[i].selected = true; break; }
+            }
         }
         app->selected_asset_id = id;
         for (int i = 0; i < GCE_MAX_ASSETS; ++i) if (app->project.assets[i].used && app->project.assets[i].id == id) {
@@ -773,6 +783,7 @@ static gce_ins_action_t inspector_action_at(const gce_rect_t *panel, bool has_vi
 }
 
 static void undo_push(gce_ui_app_t *app);
+static bool undo_pop(gce_ui_app_t *app);
 
 static bool effect_handle_click(gce_ui_app_t *app, const gce_ui_layout_t *l, int mx, int my) {
     if (!app || !l) return false;
@@ -1864,9 +1875,25 @@ static void ctx_menu_execute(gce_ui_app_t *app, int item_idx) {
         }
     } else if (action == 10) {
         if (app->ctx_target_clip_id >= 0) {
+            int sel_ids[128]; int sel_n = 0;
+            bool target_selected = false;
+            for (int i = 0; i < app->timeline.clip_count && sel_n < 128; ++i) {
+                if (app->timeline.clips[i].selected) {
+                    sel_ids[sel_n++] = app->timeline.clips[i].id;
+                    if (app->timeline.clips[i].id == app->ctx_target_clip_id) target_selected = true;
+                }
+            }
+            if (!target_selected || sel_n == 0) { sel_n = 0; sel_ids[sel_n++] = app->ctx_target_clip_id; }
             undo_push(app);
-            gce_ui_timeline_delete_clip(&app->timeline, app->ctx_target_clip_id);
-            snprintf(app->status_msg, sizeof(app->status_msg), "Clip deleted");
+            int removed = 0;
+            for (int i = 0; i < sel_n; ++i) {
+                if (gce_ui_timeline_find_clip(&app->timeline, sel_ids[i])) {
+                    gce_ui_timeline_delete_clip(&app->timeline, sel_ids[i]);
+                    removed++;
+                }
+            }
+            if (removed > 0) snprintf(app->status_msg, sizeof(app->status_msg), "Deleted %d clip component(s)", removed);
+            else { undo_pop(app); snprintf(app->status_msg, sizeof(app->status_msg), "Nothing to delete"); }
         }
     } else if (action == 11) {
         undo_push(app);
@@ -1880,11 +1907,21 @@ static void ctx_menu_execute(gce_ui_app_t *app, int item_idx) {
         else snprintf(app->status_msg, sizeof(app->status_msg), "Select at least 2 clips to link (Ctrl+Click)");
     } else if (action == 20) {
         if (app->ctx_target_asset_id >= 0) {
+            int sel_ids[GCE_MAX_ASSETS]; int sel_n = 0;
+            bool target_selected = false;
+            for (int i = 0; i < GCE_MAX_ASSETS; ++i) {
+                if (!app->project.assets[i].used || !app->project.assets[i].selected) continue;
+                sel_ids[sel_n++] = app->project.assets[i].id;
+                if (app->project.assets[i].id == app->ctx_target_asset_id) target_selected = true;
+            }
+            if (!target_selected || sel_n == 0) { sel_n = 0; sel_ids[sel_n++] = app->ctx_target_asset_id; }
             undo_push(app);
-            gce_ui_timeline_remove_asset_refs(&app->timeline, app->ctx_target_asset_id);
-            gce_project_remove_asset(&app->project, app->ctx_target_asset_id);
-            if (app->selected_asset_id == app->ctx_target_asset_id) app->selected_asset_id = -1;
-            snprintf(app->status_msg, sizeof(app->status_msg), "Media deleted from project");
+            for (int i = 0; i < sel_n; ++i) {
+                gce_ui_timeline_remove_asset_refs(&app->timeline, sel_ids[i]);
+                gce_project_remove_asset(&app->project, sel_ids[i]);
+                if (app->selected_asset_id == sel_ids[i]) app->selected_asset_id = -1;
+            }
+            snprintf(app->status_msg, sizeof(app->status_msg), sel_n > 1 ? "Media deleted from project" : "Media deleted from project");
         }
     }
     app->ctx_menu_type = GCE_CTX_NONE;
@@ -2712,32 +2749,23 @@ static void timeline_paste(gce_ui_app_t *app) {
 static void timeline_cut_at_playhead(gce_ui_app_t *app) {
     if (!app) return;
     int64_t t = app->current_time_ms;
-    int total = 0;
 
-    int sel_ids[128]; int sel_n = 0;
-    for (int i = 0; i < app->timeline.clip_count && sel_n < 128; ++i)
-        if (app->timeline.clips[i].selected) sel_ids[sel_n++] = app->timeline.clips[i].id;
-    if (sel_n == 0 && app->timeline.selected_clip_id >= 0)
-        sel_ids[sel_n++] = app->timeline.selected_clip_id;
-
-    if (sel_n > 0) {
-        undo_push(app);
-        for (int i = 0; i < sel_n; ++i)
-            total += gce_ui_timeline_split_at(&app->timeline, sel_ids[i], t);
-    } else if (app->timeline.selected_layer_index >= 0) {
-        int li = app->timeline.selected_layer_index;
-        int ids[64]; int n = 0;
-        for (int i = 0; i < app->timeline.clip_count && n < 64; ++i) {
-            if (app->timeline.clips[i].layer_index == li) ids[n++] = app->timeline.clips[i].id;
-        }
-        if (n > 0) undo_push(app);
-        for (int i = 0; i < n; ++i) total += gce_ui_timeline_split_at(&app->timeline, ids[i], t);
-    } else {
-        snprintf(app->status_msg, sizeof(app->status_msg), "Cut: select a clip or track first (X splits at playhead)");
+    /* collect all clips spanning playhead across all layers to avoid desync */
+    int ids[128]; int n = 0;
+    for (int i = 0; i < app->timeline.clip_count && n < 128; ++i) {
+        gce_tl_clip_t *c = &app->timeline.clips[i];
+        if (t > c->start_ms && t < c->start_ms + c->duration_ms) ids[n++] = c->id;
+    }
+    if (n == 0) {
+        snprintf(app->status_msg, sizeof(app->status_msg), "Cut: playhead not inside any clip");
         return;
     }
+    undo_push(app);
+    int total = 0;
+    for (int i = 0; i < n; ++i)
+        total += gce_ui_timeline_split_at(&app->timeline, ids[i], t);
     if (total > 0) snprintf(app->status_msg, sizeof(app->status_msg), "Cut: split %d component(s) at playhead", total);
-    else snprintf(app->status_msg, sizeof(app->status_msg), "Cut: playhead not inside selected clip(s)");
+    else { undo_pop(app); snprintf(app->status_msg, sizeof(app->status_msg), "Cut: playhead not inside any clip"); }
 }
 
 
@@ -2915,6 +2943,24 @@ int gce_ui_window_run(gce_ui_app_t *app) {
 
     Atom wm_delete = XInternAtom(display, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(display, win, &wm_delete, 1);
+
+    /* XDND drop target */
+    Atom xdnd_aware    = XInternAtom(display, "XdndAware", False);
+    Atom xdnd_enter    = XInternAtom(display, "XdndEnter", False);
+    Atom xdnd_position = XInternAtom(display, "XdndPosition", False);
+    Atom xdnd_status   = XInternAtom(display, "XdndStatus", False);
+    Atom xdnd_action_copy = XInternAtom(display, "XdndActionCopy", False);
+    Atom xdnd_drop     = XInternAtom(display, "XdndDrop", False);
+    Atom xdnd_leave    = XInternAtom(display, "XdndLeave", False);
+    Atom xdnd_finished = XInternAtom(display, "XdndFinished", False);
+    Atom xdnd_selection = XInternAtom(display, "XdndSelection", False);
+    Atom xdnd_type_list = XInternAtom(display, "XdndTypeList", False);
+    Atom atom_uri_list = XInternAtom(display, "text/uri-list", False);
+    Atom atom_text_plain = XInternAtom(display, "text/plain", False);
+    long xdnd_ver = 5;
+    XChangeProperty(display, win, xdnd_aware, XA_ATOM, 32, PropModeReplace, (unsigned char *)&xdnd_ver, 1);
+    Window xdnd_source = None;
+    int xdnd_accept = 0;
 
     XMapWindow(display, win);
     gce_log(GCE_LOG_INFO, "ui", "Frontend baslatildi (project panel, settings, double buffer)");
@@ -3158,6 +3204,108 @@ int gce_ui_window_run(gce_ui_app_t *app) {
 
             if (ev.type == ClientMessage && (Atom)ev.xclient.data.l[0] == wm_delete) {
                 app->running = false;
+            } else if (ev.type == ClientMessage) {
+                Atom msg = (Atom)ev.xclient.message_type;
+                if (msg == xdnd_enter) {
+                    xdnd_source = (Window)ev.xclient.data.l[0];
+                    xdnd_accept = 0;
+                    int version = (int)((ev.xclient.data.l[1] >> 24) & 0xff);
+                    bool use_list = (ev.xclient.data.l[1] & 1L) != 0;
+                    if (version <= 5) {
+                        if (use_list) {
+                            Atom actual; int fmt; unsigned long n, after; unsigned char *data = NULL;
+                            if (XGetWindowProperty(display, xdnd_source, xdnd_type_list, 0, 64, False, XA_ATOM,
+                                                   &actual, &fmt, &n, &after, &data) == Success && data) {
+                                Atom *types = (Atom *)data;
+                                for (unsigned long i = 0; i < n; i++) {
+                                    if (types[i] == atom_uri_list || types[i] == atom_text_plain) { xdnd_accept = 1; break; }
+                                }
+                                XFree(data);
+                            }
+                        } else {
+                            for (int i = 2; i < 5; i++) {
+                                Atom t = (Atom)ev.xclient.data.l[i];
+                                if (t == atom_uri_list || t == atom_text_plain) { xdnd_accept = 1; break; }
+                            }
+                        }
+                    }
+                } else if (msg == xdnd_position) {
+                    Window src = (Window)ev.xclient.data.l[0];
+                    XClientMessageEvent reply = {0};
+                    reply.type = ClientMessage;
+                    reply.window = src;
+                    reply.message_type = xdnd_status;
+                    reply.format = 32;
+                    reply.data.l[0] = (long)win;
+                    reply.data.l[1] = xdnd_accept ? 1L : 0L; /* accept */
+                    reply.data.l[2] = 0; /* empty rectangle */
+                    reply.data.l[3] = 0;
+                    reply.data.l[4] = xdnd_accept ? (long)xdnd_action_copy : 0L;
+                    XSendEvent(display, src, False, NoEventMask, (XEvent *)&reply);
+                } else if (msg == xdnd_leave) {
+                    xdnd_source = None;
+                    xdnd_accept = 0;
+                } else if (msg == xdnd_drop) {
+                    Window src = (Window)ev.xclient.data.l[0];
+                    Time ts = (Time)ev.xclient.data.l[2];
+                    if (xdnd_accept) {
+                        xdnd_source = src;
+                        XConvertSelection(display, xdnd_selection, atom_uri_list, xdnd_selection, win, ts ? ts : CurrentTime);
+                    } else {
+                        XClientMessageEvent fin = {0};
+                        fin.type = ClientMessage; fin.window = src; fin.message_type = xdnd_finished; fin.format = 32;
+                        fin.data.l[0] = (long)win; fin.data.l[1] = 0L; fin.data.l[2] = 0L;
+                        XSendEvent(display, src, False, NoEventMask, (XEvent *)&fin);
+                    }
+                }
+            } else if (ev.type == SelectionNotify) {
+                if (ev.xselection.selection == xdnd_selection && ev.xselection.property != None) {
+                    Atom actual; int fmt; unsigned long n, after; unsigned char *data = NULL;
+                    if (XGetWindowProperty(display, win, xdnd_selection, 0, 65536, False, AnyPropertyType,
+                                           &actual, &fmt, &n, &after, &data) == Success && data) {
+                        int imported = 0, failed = 0;
+                        char *buf = (char *)malloc(n + 1);
+                        if (buf) {
+                            memcpy(buf, data, n); buf[n] = '\0';
+                            char *save = NULL;
+                            for (char *line = strtok_r(buf, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+                                char path[2048];
+                                if (strncmp(line, "file://", 7) == 0) {
+                                    const char *p = line + 7;
+                                    size_t j = 0;
+                                    for (size_t i = 0; p[i] && j + 1 < sizeof(path); i++) {
+                                        if (p[i] == '%' && p[i+1] && p[i+2]) {
+                                            char hex[3] = {p[i+1], p[i+2], 0};
+                                            path[j++] = (char)strtol(hex, NULL, 16);
+                                            i += 2;
+                                        } else path[j++] = p[i];
+                                    }
+                                    path[j] = '\0';
+                                } else {
+                                    snprintf(path, sizeof(path), "%s", line);
+                                }
+                                if (!path[0]) continue;
+                                char err[256] = {0};
+                                int r = gce_project_import_path(&app->project, app->selected_bin_id, path, err, sizeof(err));
+                                if (r > 0) imported += r; else failed++;
+                            }
+                            free(buf);
+                        }
+                        XFree(data);
+                        XDeleteProperty(display, win, xdnd_selection);
+                        if (imported > 0) snprintf(app->status_msg, sizeof(app->status_msg), "Imported %d item(s) via drop%s", imported, failed ? " (some failed)" : "");
+                        else if (failed > 0) snprintf(app->status_msg, sizeof(app->status_msg), "Drop import failed");
+                        dirty = true;
+                    }
+                    if (xdnd_source != None) {
+                        XClientMessageEvent fin = {0};
+                        fin.type = ClientMessage; fin.window = xdnd_source; fin.message_type = xdnd_finished; fin.format = 32;
+                        fin.data.l[0] = (long)win; fin.data.l[1] = 1L; fin.data.l[2] = (long)xdnd_action_copy;
+                        XSendEvent(display, xdnd_source, False, NoEventMask, (XEvent *)&fin);
+                    }
+                    xdnd_source = None;
+                    xdnd_accept = 0;
+                }
             } else if (ev.type == Expose) {
                 if (back) { XCopyArea(display, back, win, gc, 0, 0, (unsigned)app->width, (unsigned)app->height, 0, 0); XFlush(display); }
             } else if (ev.type == ConfigureNotify) {
@@ -3187,6 +3335,14 @@ int gce_ui_window_run(gce_ui_app_t *app) {
                         } else {
                             snprintf(app->status_msg, sizeof(app->status_msg), "Nothing to undo");
                         }
+                    } else if (ctrl && (key == XK_a || key == XK_A)) {
+                        for (int i = 0; i < app->timeline.clip_count; ++i)
+                            app->timeline.clips[i].selected = true;
+                        if (app->timeline.clip_count > 0)
+                            app->timeline.selected_clip_id = app->timeline.clips[app->timeline.clip_count - 1].id;
+                        for (int i = 0; i < GCE_MAX_ASSETS; ++i)
+                            if (app->project.assets[i].used) app->project.assets[i].selected = true;
+                        snprintf(app->status_msg, sizeof(app->status_msg), "Select all");
                     } else if (ctrl && (key == XK_c || key == XK_C)) {
                         timeline_copy_selected(app);
                     } else if (ctrl && (key == XK_v || key == XK_V)) {

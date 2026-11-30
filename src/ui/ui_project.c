@@ -109,7 +109,9 @@ static gce_asset_type_t detect_type(const char *path) {
         has_ext_ci(path, ".bmp") || has_ext_ci(path, ".gif") || has_ext_ci(path, ".tif") ||
         has_ext_ci(path, ".tiff") || has_ext_ci(path, ".webp")) return GCE_ASSET_IMAGE;
     if (has_ext_ci(path, ".wav") || has_ext_ci(path, ".mp3") || has_ext_ci(path, ".aac") ||
-        has_ext_ci(path, ".flac") || has_ext_ci(path, ".ogg") || has_ext_ci(path, ".m4a")) return GCE_ASSET_AUDIO;
+        has_ext_ci(path, ".flac") || has_ext_ci(path, ".ogg") || has_ext_ci(path, ".m4a") ||
+        has_ext_ci(path, ".opus") || has_ext_ci(path, ".wma") || has_ext_ci(path, ".aif") ||
+        has_ext_ci(path, ".aiff") || has_ext_ci(path, ".mka")) return GCE_ASSET_AUDIO;
     return GCE_ASSET_UNKNOWN;
 }
 
